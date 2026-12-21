@@ -69,8 +69,17 @@ await sleep(900);
 check('点「浅色」后 data-theme', await theme(), 'light');
 const lightBg = await bg();
 check('浅色底色与深色不同', lightBg !== darkBg, (v) => v === true);
-check('浅色底色是浅色（#f6f4ff）', lightBg, (v) => v === '#f6f4ff');
-check('深色底色是深色（#0a0a1a）', darkBg, '#0a0a1a');
+// 不写死色值：调色板会改，判据是「浅色主题的底色确实亮、深色确实暗」。
+const luma = (hex) => {
+  const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || '').trim());
+  if (!m) return null;
+  const n = parseInt(m[1], 16);
+  return (((n >> 16) & 255) * 0.2126 + ((n >> 8) & 255) * 0.7152 + (n & 255) * 0.0722);
+};
+const lightLuma = luma(lightBg);
+const darkLuma = luma(darkBg);
+check('浅色底色确实偏亮', lightBg, () => lightLuma !== null && lightLuma > 180);
+check('深色底色确实偏暗', darkBg, () => darkLuma !== null && darkLuma < 60);
 
 // 跟随系统：本机系统是浅色还是深色都要能落地成两者之一（不是空值）。
 await ev(`(() => {
