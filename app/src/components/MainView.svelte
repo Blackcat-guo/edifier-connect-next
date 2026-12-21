@@ -50,6 +50,7 @@
     oninstallupdate,
     onsetnotification,
     onwindowmode,
+    onfloatsize,
     launchAtStartup,
     onautostart,
   }: {
@@ -79,6 +80,7 @@
     onsetanc: (level: number, progress: number | null) => void;
     /// 切窗口模式：mini 与主窗互斥，只显示一个。
     onwindowmode: (mode: "main" | "floating") => void;
+    onfloatsize: (width: number, height: number) => void;
     /// 开机自启的**真实**状态（读注册表，不信配置文件）。
     launchAtStartup: boolean;
     onautostart: (enabled: boolean) => void;
@@ -638,6 +640,7 @@
         </label>
         <p class="hidden-noise mt-2">
           连接后自动套用；降噪档位语义随机型 ANC 组表变化，这里用档位序号。
+          锁定只针对「在耳机上按键切走」：你在本应用里点其它档位时，锁定目标会跟着改成那一档。
         </p>
       </section>
 
@@ -697,6 +700,18 @@
             开始倒计时
           </button>
           <button class="btn" onclick={oncancelcountdown} disabled={busy || snap.countdownSecs === null}>取消</button>
+          <!-- 立即关机（0xCE）。用户 2026-12-21 第 1 条：原来它单独漂在「解码与采样率」卡
+               外面、右侧贴边，看起来像卡片的孤儿按钮。它是关机动作，和倒计时关机同属一组，
+               所以挪进这张卡；用 btn-danger 与其它按钮区分开。 -->
+          <button
+            id="btn-shutdown"
+            class="btn btn-danger"
+            onclick={onshutdown}
+            disabled={busy || !snap.connected || !snap.supportsShutdown}
+            title={snap.supportsShutdown ? "向耳机发送 0xCE 立即关机" : "该机型未声明支持直接关机（0xD8 字节 10 bit0=false）"}
+          >
+            立即关机
+          </button>
         </div>
         {#if !snap.supportsShutdown}
           <!-- 到点要发 0xCE，而 0xCE 的开关是 is_support_shutdown（字节 10 bit0），
@@ -822,25 +837,7 @@
           耳机侧的高清档位不会改变系统侧的传输编码。
         </p>
       </section>
-
-      <div class="flex justify-end">
-        <button
-          class="btn"
-          style="border-color: var(--err); color: var(--err);"
-          onclick={onshutdown}
-          disabled={busy || !snap.supportsShutdown}
-          title={snap.supportsShutdown ? "向耳机发送 0xCE 直接关机" : "该机型未声明支持直接关机（0xD8 字节 10 bit0=false）"}
-        >
-          耳机软关机
-        </button>
-      </div>
-      {#if !snap.supportsShutdown}
-        <p class="hidden-noise mt-2 text-right">
-          该机型未声明支持直接关机（0xD8 字节 10 bit0=false），按钮已禁用。
-        </p>
-      {/if}
     {/if}
-
     <!-- 设置（需求 8 快捷键 / 需求 14 升级渠道）：未连接时也可改 -->
     <section class="card mb-4 px-5 py-4 sm:px-6 sm:py-5">
       <h2 class="section-title mb-3 text-[15px] font-semibold tracking-[-0.01em]">设置</h2>
@@ -855,8 +852,28 @@
         />
       </label>
 
+      <div class="mb-3 text-[13px] text-[var(--text-dim)]">
+        迷你窗大小
+        <div class="mt-1 flex flex-wrap gap-2">
+          {#each [{ label: "紧凑", w: 300, h: 168 }, { label: "标准", w: 320, h: 184 }, { label: "宽松", w: 380, h: 236 }] as opt (opt.label)}
+            <button
+              id={`btn-float-size-${opt.w}`}
+              class="btn px-3 py-1 text-[12px]"
+              class:active={settings.floatingWidth === opt.w && settings.floatingHeight === opt.h}
+              onclick={() => onfloatsize(opt.w, opt.h)}
+            >
+              {opt.label}
+              <span class="ml-1 text-[10px] text-[var(--text-dim)]">{opt.w}×{opt.h}</span>
+            </button>
+          {/each}
+        </div>
+        <p class="mt-1 text-[11px] text-[var(--text-dim)]">
+          迷你窗里右上角的 ⤢ 按钮也能就地切换这三档。改尺寸不会移动窗口位置。
+        </p>
+      </div>
+
       <label class="mb-3 block text-[13px] text-[var(--text-dim)]">
-        升级源地址（GitHub Release 或自建清单，留空表示未配置）
+        升级源地址（默认本仓库的 GitHub Release；留空同样回落到默认）
         <input
           class="field mt-1 w-full"
           value={settings.updateFeed}
@@ -864,6 +881,9 @@
           placeholder="https://api.github.com/repos/<你>/<仓库>/releases/latest"
         />
       </label>
+      <p class="mb-3 -mt-2 text-[11px] text-[var(--text-dim)]">
+        实际使用：<span class="select-all">{updateInfo?.feedUrl || "（读取中）"}</span>
+      </p>
 
       <!-- 需求 15：主题（深色/浅色/跟随系统）。三档都存后端，重启后保持。 -->
       <div class="mb-3 text-[12px] text-[var(--text-dim)]">
@@ -941,9 +961,9 @@
       <p class="mb-2 text-[11px] text-[var(--text-dim)]">
         当前版本 {updateInfo?.currentVersion ?? "—"} ·
         {#if updateInfo?.configured}
-          升级源已配置（{updateInfo.feedUrl}）
+          升级源：{updateInfo.feedUrl}
         {:else}
-          升级源未配置：填了 https 地址并保存后才能检查更新
+          升级源为空：填了 https 地址并保存后才能检查更新
         {/if}
       </p>
 

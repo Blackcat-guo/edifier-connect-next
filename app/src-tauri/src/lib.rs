@@ -156,18 +156,24 @@ pub fn run() {
                     }
                 };
                 let session = Arc::new(Mutex::new(None));
+                // 迷你窗尺寸从设置里恢复（用户 2026-12-21 第 5 条：迷你窗可调大小）。
+                let dims = (
+                    settings_for_state.floating_width,
+                    settings_for_state.floating_height,
+                );
                 handle.manage(AppState {
                     engine: engine.clone(),
                     session: session.clone(),
                     address: Arc::new(Mutex::new(None)),
                     model: Arc::new(Mutex::new(None)),
-        mac: Arc::new(Mutex::new(None)),
+                    mac: Arc::new(Mutex::new(None)),
                     preset: Arc::new(Mutex::new(preset)),
                     settings: Arc::new(Mutex::new(settings_for_state)),
                     config_dir: dir_for_state,
                     lock_at: Arc::new(std::sync::Mutex::new(None)),
                     relink_at: Arc::new(std::sync::Mutex::new(None)),
                     countdown: Arc::new(Mutex::new(None)),
+                    floating_dims: Arc::new(std::sync::Mutex::new(dims)),
                 });
                 handle.emit("ble-ready", ()).ok();
 
@@ -516,6 +522,7 @@ pub fn run() {
             commands::shutdown_device,
             commands::toggle_floating,
             commands::set_window_mode,
+            commands::set_floating_size,
             commands::reconnect_last,
             commands::get_preset,
             commands::set_preset,

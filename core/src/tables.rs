@@ -76,7 +76,9 @@ pub fn anc_modes(group: u8) -> Vec<AncMode> {
         13 => vec![
             anc(1, "标准"),
             anc(2, "降噪"),
-            anc_gain(3, "可调增益环境声"),
+            // 用户 2026-12-21 反馈：这一档就是「环境声」，加「可调增益」前缀反而看不懂，
+            // 按用户要求改名。仅改显示名，档位字节与 adjustable_gain 语义不变。
+            anc_gain(3, "环境声模式"),
             anc(4, "人声增强"),
         ],
         14 => vec![
@@ -321,9 +323,11 @@ mod tests {
     #[test]
     fn w820nb_anc_group_13_matches_official_table() {
         // 依据 getANC(13)：1 标准 / 2 降噪 / 3 可调增益环境声 / 4 人声增强
+        // 第 3 档在 UI 上显示为「环境声模式」（用户 2026-12-21 第 3 条），
+        // 档位字节与 adjustable_gain 语义不变，只是名字更好懂。
         assert_eq!(anc_name(13, 1), Some("标准"));
         assert_eq!(anc_name(13, 2), Some("降噪"));
-        assert_eq!(anc_name(13, 3), Some("可调增益环境声"));
+        assert_eq!(anc_name(13, 3), Some("环境声模式"));
         assert_eq!(anc_name(13, 4), Some("人声增强"));
         assert_eq!(anc_name(13, 5), None, "组 13 没有第 5 档，不能编个名字出来");
         assert_eq!(anc_default_level(13), Some(1), "连接后应回到「标准」");

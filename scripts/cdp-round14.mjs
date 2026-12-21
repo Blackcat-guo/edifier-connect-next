@@ -89,7 +89,7 @@ check(
 );
 
 const shutdownGated = await evalJs(`(() => {
-  const btn = [...document.querySelectorAll('button')].find(b => b.textContent.includes('软关机'));
+  const btn = document.getElementById('btn-shutdown');
   return btn ? { disabled: btn.disabled, title: btn.title } : null;
 })()`);
 check(
@@ -122,6 +122,97 @@ if (state.connected) {
 // 7. 悬浮窗 target 仍在且无 LDAC
 const floatT = targets.find((t) => t.url.includes('#/floating'));
 check('悬浮窗 target 存在', !!floatT);
+
+// 8. 用户 2026-12-21 六条反馈
+const shutdownInCard = await evalJs(`(() => {
+  const btn = document.getElementById('btn-shutdown');
+  if (!btn) return null;
+  const sec = btn.closest('section.card');
+  return sec ? sec.textContent.includes('倒计时关机') : false;
+})()`);
+check('① 立即关机按钮在倒计时卡片内（不再漂在卡片外）', shutdownInCard === true, String(shutdownInCard));
+check('① 旧文案「耳机软关机」已消失', !(text || '').includes('耳机软关机'));
+
+const feed = await inv('get_update_info');
+check(
+  '② 升级源默认指向本仓库 Release',
+  typeof feed.feedUrl === 'string' && feed.feedUrl.includes('edifier-connect-next/releases/latest') && feed.configured === true,
+  feed.feedUrl
+);
+
+const ancNames = await evalJs(`(() => {
+  const sec = [...document.querySelectorAll('section.card')].find(s => s.textContent.includes('降噪模式'));
+  return sec ? [...sec.querySelectorAll('button.pill')].map(b => b.textContent.trim()) : null;
+})()`);
+check('③ 组 13 第 3 档显示「环境声模式」', Array.isArray(ancNames) && ancNames.includes('环境声模式'), JSON.stringify(ancNames));
+check('③ 旧名「可调增益环境声」不再出现', !(text || '').includes('可调增益环境声'));
+
+if (state.connected && Array.isArray(ancNames) && ancNames.includes('人声增强')) {
+  // ④ 人声增强：预设开着锁定时点它也必须留得住（锁定目标跟着改）
+  const before = await inv('get_state');
+  await evalJs(`(() => {
+    const sec = [...document.querySelectorAll('section.card')].find(s => s.textContent.includes('降噪模式'));
+    [...sec.querySelectorAll('button.pill')].find(b => b.textContent.trim() === '人声增强').click();
+  })()`);
+  await sleep(3500);
+  const after = await inv('get_state');
+  check('④ 人声增强点击后档位保持（不被预设锁定改回）', after.ancLevel === 4, `${before.ancName} -> ${after.ancName}`);
+  if (before.ancLevel !== null) {
+    await inv('set_anc_level', { level: before.ancLevel, progress: null });
+    await sleep(800);
+  }
+} else {
+  console.log('SKIP  ④ 人声增强：耳机未连接或该组无此档');
+}
+
+const sizeBtns = await evalJs(`[...document.querySelectorAll('button[id^="btn-float-size-"]')].map(b => b.textContent.trim())`);
+check('⑤ 主窗有迷你窗三档尺寸按钮', Array.isArray(sizeBtns) && sizeBtns.length === 3, JSON.stringify(sizeBtns));
+
+if (floatT) {
+  const fws = new WebSocket(floatT.webSocketDebuggerUrl);
+  await new Promise((res, rej) => {
+    fws.onopen = res;
+    fws.onerror = () => rej(new Error('floating ws 失败'));
+  });
+  let fseq = 0;
+  const fpend = new Map();
+  fws.onmessage = (ev) => {
+    const m = JSON.parse(ev.data);
+    if (m.id && fpend.has(m.id)) {
+      fpend.get(m.id)(m);
+      fpend.delete(m.id);
+    }
+  };
+  const feval = (expression) =>
+    new Promise((res) => {
+      const id = ++fseq;
+      fpend.set(id, (m) =>
+        res(m.result?.exceptionDetails ? { __err: String(m.result.exceptionDetails.exception?.description || '') } : m.result?.result?.value)
+      );
+      fws.send(JSON.stringify({ id, method: 'Runtime.evaluate', params: { expression, awaitPromise: true, returnByValue: true } }));
+    });
+
+  const ring = await feval(`(() => {
+    const r = document.querySelector('[aria-label="电量"]');
+    return r ? { ok: true, w: r.style.width, bg: getComputedStyle(r).backgroundImage.slice(0, 24) } : { ok: false };
+  })()`);
+  check('⑥ 迷你窗用电量圆环（conic-gradient）', ring?.ok === true && /conic-gradient/.test(ring?.bg || ''), JSON.stringify(ring));
+
+  const overflow = await feval(`document.documentElement.scrollHeight - window.innerHeight`);
+  check('⑥ 迷你窗内容不溢出', typeof overflow === 'number' && overflow <= 2, `overflow=${overflow}`);
+
+  const hasSizeBtn = await feval(`!!document.querySelector('#btn-float-size')`);
+  check('⑤ 迷你窗内有尺寸切换按钮', hasSizeBtn === true);
+
+  const before = await feval(`JSON.stringify({w: window.innerWidth, h: window.innerHeight})`);
+  await feval(`document.querySelector('#btn-float-size').click()`);
+  await sleep(1400);
+  const after = await feval(`JSON.stringify({w: window.innerWidth, h: window.innerHeight})`);
+  check('⑤ 迷你窗尺寸真的变了', before !== after, `${before} -> ${after}`);
+  fws.close();
+} else {
+  console.log('SKIP  ⑤⑥ 迷你窗：没有 floating target');
+}
 
 const failed = results.filter((r) => !r.ok);
 console.log(`\n${results.length - failed.length}/${results.length} 通过`);

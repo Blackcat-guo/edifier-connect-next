@@ -75,12 +75,17 @@ console.log(`set_anc_level(${target}) 返回耗时 ${tCall} ms`);
 console.log(`读回 ancLevel=${after.ancLevel}（期望 ${target}）`);
 console.log(`${after.ancLevel === target ? 'PASS' : 'FAIL'}  命令返回时快照已是新档位`);
 
-// 恢复原档位。
+// 恢复原档位。设备回包窗口是 2500 ms，写完后立刻读可能还是旧值，
+// 所以这里轮询等它落地，而不是睡固定 600 ms 就断言。
 if (original !== null && original !== target) {
   await ev(`window.__TAURI_INTERNALS__.invoke('set_anc_level', { level: ${original}, progress: null }).catch(() => null)`);
-  await sleep(600);
-  const back = await ev(`window.__TAURI_INTERNALS__.invoke('get_state')`);
-  console.log(`${back.ancLevel === original ? 'PASS' : 'FAIL'}  已恢复原档位 ${original}（读回 ${back.ancLevel}）`);
+  let back = null;
+  for (let i = 0; i < 8; i++) {
+    await sleep(500);
+    back = await ev(`window.__TAURI_INTERNALS__.invoke('get_state')`);
+    if (back.ancLevel === original) break;
+  }
+  console.log(`${back?.ancLevel === original ? 'PASS' : 'FAIL'}  已恢复原档位 ${original}（读回 ${back?.ancLevel}）`);
 }
 
 // 对照：旧实现在等下一个 300 ms 泵 tick 时，这里至少会多 300 ms。

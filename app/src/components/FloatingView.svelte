@@ -8,25 +8,51 @@
     snap,
     busy,
     media,
+    floatingWidth,
+    floatingHeight,
     onsetanc,
     onseteq,
     onmediacontrol,
     onwindowmode,
+    onfloatsize,
   }: {
     snap: StateDto;
     busy: boolean;
     /// 系统媒体会话（Windows SMTC）；Android 为 null。
     media: import("../lib/types").MediaInfo | null;
+    floatingWidth: number;
+    floatingHeight: number;
     onsetanc: (level: number, progress: number | null) => void;
     onseteq: (level: number) => void;
     onmediacontrol: (action: "toggle" | "play" | "pause" | "next" | "previous") => void;
     onwindowmode: (mode: "main" | "floating") => void;
+    onfloatsize: (width: number, height: number) => void;
   } = $props();
 
   const pct = (v: number | null) => (v === null ? "--" : `${v}%`);
   const isAndroid = /Android/i.test(navigator.userAgent);
-  // 悬浮窗无边框，没有系统关闭按钮；给它一个自己的入口。
-  // 用 hide 而不是 close：close 会销毁 webview，旧版之后再也打不开迷你窗。
+
+  // 三档预设尺寸（用户 2026-12-21 第 5 条）：紧凑 / 标准 / 宽松。
+  // 只提供几档而不是自由拖拽，是因为悬浮窗没有边框，拖拽边角在透明窗口上很难命中。
+  const SIZES = [
+    { key: "s", label: "紧凑", w: 300, h: 168 },
+    { key: "m", label: "标准", w: 320, h: 184 },
+    { key: "l", label: "宽松", w: 380, h: 236 },
+  ] as const;
+  const sizeIndex = $derived(
+    Math.max(
+      0,
+      SIZES.findIndex((s) => s.w === floatingWidth && s.h === floatingHeight),
+    ),
+  );
+  const nextSize = () => {
+    const n = SIZES[(sizeIndex + 1) % SIZES.length];
+    onfloatsize(n.w, n.h);
+  };
+
+  // 电量环几何：跟着窗口尺寸走，紧凑档也不能把小环挤变形。
+  const ring = $derived(floatingHeight >= 210 ? 64 : floatingHeight >= 175 ? 54 : 46);
+
   const close = async () => {
     try {
       await getCurrentWindow().hide();
@@ -38,13 +64,19 @@
   const toMain = () => onwindowmode("main");
 </script>
 
-<div class="floating-root flex h-full flex-col gap-2 px-3.5 pb-3 pt-2.5">
+<div class="floating-root flex h-full flex-col gap-1.5 px-3 pb-2.5 pt-2">
   <div class="drag-bar flex items-center justify-between gap-2" data-tauri-drag-region>
-    <span class="glow-title text-[12px] font-semibold tracking-[-0.01em]" data-tauri-drag-region>EDIFIER</span>
-    <span class="num text-[13px] font-semibold tracking-[-0.01em]" data-tauri-drag-region>
-      {snap.connected ? pct(snap.batteryPercent) : "未连接"}
-    </span>
+    <span class="glow-title text-[12px] font-semibold tracking-[-0.01em]" data-tauri-drag-region
+      >EDIFIER</span
+    >
     <span class="flex items-center gap-1">
+      <button
+        id="btn-float-size"
+        class="winbtn !h-[18px] !w-[18px] text-[10px]"
+        title={`切换迷你窗大小（当前：${SIZES[sizeIndex].label}）`}
+        aria-label="切换迷你窗大小"
+        onclick={nextSize}>⤢</button
+      >
       <button
         id="btn-to-main"
         class="winbtn !h-[18px] !w-[18px] text-[10px]"
@@ -59,6 +91,43 @@
         onclick={close}>✕</button
       >
     </span>
+  </div>
+
+  <!-- 电量环 + 型号/状态（用户 2026-12-21 第 6 条：要用圆环显示电量） -->
+  <div class="flex items-center gap-2.5">
+    <div
+      class="grid shrink-0 place-items-center rounded-full"
+      style="width:{ring}px; height:{ring}px; background: conic-gradient(var(--accent) {snap.connected
+        ? (snap.batteryPercent ?? 0)
+        : 0}%, var(--range-track) 0);"
+      aria-label="电量"
+    >
+      <div
+        class="grid place-items-center rounded-full bg-[var(--bg-1)]"
+        style="width:{ring - 10}px; height:{ring - 10}px;"
+      >
+        <div class="text-center leading-none">
+          <div class="num text-[13px] font-semibold tracking-[-0.02em]">
+            {snap.connected ? pct(snap.batteryPercent) : "--"}
+          </div>
+          {#if snap.charging}
+            <div class="mt-0.5 text-[8px] text-[var(--accent)]">充电</div>
+          {/if}
+        </div>
+      </div>
+    </div>
+    <div class="min-w-0 flex-1">
+      <div class="truncate text-[12px] font-semibold tracking-[-0.01em]">
+        {snap.connected ? (snap.model ?? "已连接") : "未连接耳机"}
+      </div>
+      <div class="mt-0.5 truncate text-[10px] text-[var(--text-dim)]">
+        {#if snap.connected}
+          降噪 {snap.ancName ?? "—"} · 音效 {snap.eqName ?? "—"}
+        {:else}
+          切到主窗口连接
+        {/if}
+      </div>
+    </div>
   </div>
 
   <!-- 系统媒体（Windows SMTC）：迷你窗口里直接放上一首/播放/下一首 -->
@@ -105,7 +174,8 @@
           class="pill !px-2 !py-0.5 text-[11px]"
           class:active={snap.ancLevel === mode.level}
           disabled={busy || !snap.supportsAnc}
-          onclick={() => onsetanc(mode.level, null)}>{mode.name}</button
+          onclick={() => onsetanc(mode.level, mode.adjustableGain ? 16 : null)}
+          >{mode.name}</button
         >
       {/each}
     </div>
@@ -119,9 +189,11 @@
         >
       {/each}
     </div>
-    <div class="flex items-center justify-between text-[10px] text-[var(--text-dim)]">
-      <span>降噪 {snap.ancName ?? "—"} · 音效 {snap.eqName ?? "—"}</span>
-      <span title="采样率来自系统音频端点">{snap.audioFormat ?? "—"}</span>
+    <div class="mt-auto flex items-center justify-between text-[10px] text-[var(--text-dim)]">
+      <span class="truncate" title={snap.audioDevice ?? ""}>
+        {snap.wiredUsb ? "USB 音频" : "蓝牙音频"}
+      </span>
+      <span class="num" title="采样率来自系统音频端点">{snap.audioFormat ?? "—"}</span>
     </div>
   {:else}
     <p class="text-[11px] text-[var(--text-dim)]">未连接耳机。切到主窗口连接后再用迷你模式。</p>

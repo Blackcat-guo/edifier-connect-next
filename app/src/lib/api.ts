@@ -53,6 +53,10 @@ export const toggleFloating = () => invoke<boolean>("toggle_floating");
 /** 切窗口模式：mini 与主窗互斥，只显示一个（托盘菜单走同一条命令）。 */
 export const setWindowMode = (mode: "main" | "floating") => invoke<void>("set_window_mode", { mode });
 
+/** 调迷你窗尺寸（用户 2026-12-21 第 5 条）。后端会校验范围并落盘，返回实际生效值。 */
+export const setFloatingSize = (width: number, height: number) =>
+  invoke<[number, number]>("set_floating_size", { width, height });
+
 /** 开机自启的真实状态（读注册表；安卓恒 false）。 */
 export const launchAtStartupState = () => invoke<boolean>("launch_at_startup_state");
 

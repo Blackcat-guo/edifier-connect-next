@@ -38,6 +38,9 @@ pub struct AppState {
     pub relink_at: Arc<std::sync::Mutex<Option<Instant>>>,
     /// 客户端倒计时关机（需求 6 的软实现，见 timer.rs）。
     pub countdown: Arc<Mutex<Option<crate::timer::Countdown>>>,
+    /// 迷你窗当前尺寸（逻辑像素）。用标准库锁：`show_floating_only` 是同步函数，
+    /// 托盘菜单与窗口命令都会调它，那里拿不到 tokio 的 async 锁。
+    pub floating_dims: Arc<std::sync::Mutex<(u32, u32)>>,
 }
 
 /// 给前端的设备状态（camelCase，与 types.ts 一一对应）。
@@ -919,6 +922,24 @@ pub async fn set_anc_level(
     if flush_now(&state).await == 0 {
         eprintln!("[anc] 档位 {level} 已排队但没有回包（链路可能正忙）");
     }
+    // 用户在本应用里主动选档位，等于告诉「锁定」这一档才是目标值。
+    //
+    // 不同步这一步的话，开了「锁定降噪档位」之后每一次手动切换都会在 2 s 内被泵
+    // 改回预设值——用户看到的就是「点了没反应」（2026-12-21 真机复现：预设锁定
+    // 1「标准」，点「人声增强」2 s 后自动跳回「标准」）。锁定要防的是「在耳机上
+    // 按键切走」，不是「用户在应用里主动换」。
+    {
+        let mut preset = state.preset.lock().await;
+        if preset.enabled && preset.lock_anc && preset.anc_level != Some(level) {
+            let mut next = preset.clone();
+            next.anc_level = Some(level);
+            if let Err(e) = crate::preset::save(&state.config_dir, &next) {
+                eprintln!("[preset] 跟随手动切档更新锁定值失败：{e}");
+            } else {
+                *preset = next;
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1079,24 +1100,30 @@ pub async fn shutdown_device(state: State<'_, AppState>) -> Result<(), String> {
 /// 用户要求「迷你模式距离窗口右边以及菜单栏下面都要有一点距离」，所以不贴边。
 const FLOATING_GAP: f64 = 14.0;
 
-/// 悬浮窗逻辑尺寸；加媒体控制行后高度从 150 调到 184。
-///
-/// 运行时会**显式 set_size**：本机实测只改 `tauri.conf.json` 时窗口仍是旧高度
-/// （2026-10-27：配置 184，实际 154），显式设置后两者一致，避免布局靠运气。
-const FLOATING_W: f64 = 320.0;
-const FLOATING_H: f64 = 184.0;
-
-/// 把悬浮窗的**内容区**定到规定尺寸。
+/// 把悬浮窗的**内容区**定到给定尺寸。
 ///
 /// 第一次 `show()` 之前设置时，本机实测（2026-10-27）会多出 30 px；
-/// `show()` 之后再设一次就正确落在 184。两次都设，既保证首帧不越界，也保证后续稳定。
-fn set_floating_size(win: &tauri::WebviewWindow) {
+/// `show()` 之后再设一次就正确落在目标值。两次都设，既保证首帧不越界，也保证后续稳定。
+fn apply_floating_size(win: &tauri::WebviewWindow, w: u32, h: u32) {
     if let Err(e) = win.set_size(tauri::Size::Logical(tauri::LogicalSize::new(
-        FLOATING_W,
-        FLOATING_H,
+        f64::from(w),
+        f64::from(h),
     ))) {
         eprintln!("[floating] 设置尺寸失败：{e}");
     }
+}
+
+/// 当前生效的迷你窗尺寸。
+///
+/// 尺寸存在 `AppState.floating_dims`（普通 Mutex，不用 async 锁）：`show_floating_only`
+/// 是同步函数，被托盘菜单与窗口命令共用，拿不到 tokio 锁。
+fn floating_dims(app: &AppHandle) -> (u32, u32) {
+    app.try_state::<AppState>()
+        .map(|st| *st.floating_dims.lock().unwrap())
+        .unwrap_or((
+            crate::settings::DEFAULT_FLOATING_W,
+            crate::settings::DEFAULT_FLOATING_H,
+        ))
 }
 
 /// 把悬浮窗摆到主显示器**工作区**的右下角。
@@ -1127,10 +1154,11 @@ fn show_floating_only(app: &AppHandle) -> Result<bool, String> {
         .get_webview_window("floating")
         .ok_or_else(|| "悬浮窗未创建（请重启应用）".to_string())?;
     // 显式定尺寸：只靠 tauri.conf.json 时本机实测会出现「配置 184、运行时 154」的漂移，
-    // 媒体行会被挤到窗口外。show 前后各设一次，见 `set_floating_size` 注释。
-    set_floating_size(&win);
+    // 媒体行会被挤到窗口外。show 前后各设一次，见 `apply_floating_size` 注释。
+    let (w, h) = floating_dims(app);
+    apply_floating_size(&win, w, h);
     win.show().map_err(|e| format!("显示迷你窗失败：{e}"))?;
-    set_floating_size(&win);
+    apply_floating_size(&win, w, h);
     if let Err(e) = place_floating(app, &win) {
         eprintln!("[floating] {e}");
     }
@@ -1191,6 +1219,49 @@ pub fn set_window_mode(app: AppHandle, mode: String) -> Result<(), String> {
         "floating" => show_floating_only(&app).map(|_| ()),
         other => Err(format!("未知窗口模式：{other}（只接受 main / floating）")),
     }
+}
+
+/// 调整迷你窗尺寸并记住（用户 2026-12-21 第 5 条：迷你窗要能自己调大小）。
+///
+/// 只改尺寸不动位置：用户可能已经把迷你窗拖到了别处，跟着重摆会打断他。
+#[tauri::command]
+pub async fn set_floating_size(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    width: u32,
+    height: u32,
+) -> Result<(u32, u32), String> {
+    use crate::settings::{FLOATING_H_RANGE, FLOATING_W_RANGE};
+    if !(FLOATING_W_RANGE.0..=FLOATING_W_RANGE.1).contains(&width) {
+        return Err(format!(
+            "迷你窗宽度必须在 {}-{} 之间，收到 {width}",
+            FLOATING_W_RANGE.0, FLOATING_W_RANGE.1
+        ));
+    }
+    if !(FLOATING_H_RANGE.0..=FLOATING_H_RANGE.1).contains(&height) {
+        return Err(format!(
+            "迷你窗高度必须在 {}-{} 之间，收到 {height}",
+            FLOATING_H_RANGE.0, FLOATING_H_RANGE.1
+        ));
+    }
+
+    let win = app
+        .get_webview_window("floating")
+        .ok_or_else(|| "悬浮窗未创建（请重启应用）".to_string())?;
+    apply_floating_size(&win, width, height);
+    *state.floating_dims.lock().unwrap() = (width, height);
+
+    // 落盘：下次启动与下次显示迷你窗都按这个尺寸来。
+    // 保存失败只记日志——尺寸已经生效，不该因为写盘失败就把界面回退。
+    let mut settings = state.settings.lock().await.clone();
+    settings.floating_width = width;
+    settings.floating_height = height;
+    if let Err(e) = crate::settings::save(&state.config_dir, &settings) {
+        eprintln!("[floating] 保存尺寸失败：{e}");
+    } else {
+        *state.settings.lock().await = settings;
+    }
+    Ok((width, height))
 }
 
 
@@ -1346,9 +1417,11 @@ pub struct UpdateInfo {
 #[tauri::command]
 pub async fn get_update_info(state: State<'_, AppState>) -> Result<UpdateInfo, String> {
     let s = state.settings.lock().await.clone();
+    let feed = s.resolved_update_feed().to_string();
     Ok(UpdateInfo {
-        configured: !s.update_feed.is_empty(),
-        feed_url: s.update_feed,
+        // 内置默认源也算「已配置」：否则界面会说「未配置」而实际上一直在检查本仓库。
+        configured: !feed.is_empty(),
+        feed_url: feed,
         current_version: env!("CARGO_PKG_VERSION").to_string(),
     })
 }
@@ -1399,7 +1472,10 @@ pub async fn cancel_countdown(app: AppHandle, state: State<'_, AppState>) -> Res
 pub async fn check_update(
     state: State<'_, AppState>,
 ) -> Result<Option<crate::update::AvailableUpdate>, String> {
-    let feed = state.settings.lock().await.update_feed.clone();
+    let feed = state.settings.lock().await.resolved_update_feed().to_string();
+    if feed.is_empty() {
+        return Err("升级源为空：请在设置里填写 https:// 地址，或恢复默认（本仓库 Release）".into());
+    }
     crate::update::check(&feed, env!("CARGO_PKG_VERSION")).await
 }
 

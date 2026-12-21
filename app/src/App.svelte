@@ -25,7 +25,7 @@
   let media = $state<import("./lib/types").MediaInfo | null>(null);
   const isAndroid = /Android/i.test(navigator.userAgent);
   let preset = $state<api.Preset>({ enabled: false, ancLevel: null, eqLevel: null, lockAnc: false });
-  let settings = $state<Settings>({ floatingShortcut: "Ctrl+Alt+E", updateFeed: "", knownDevices: [], theme: "dark", watermark: true, autoStandardOnConnect: true, autoConnectLast: true, launchAtStartup: false });
+  let settings = $state<Settings>({ floatingShortcut: "Ctrl+Alt+E", updateFeed: "", knownDevices: [], theme: "dark", watermark: true, autoStandardOnConnect: true, autoConnectLast: true, launchAtStartup: false, floatingWidth: 320, floatingHeight: 184 });
   let myDevices = $state<import("./lib/types").KnownDevice[]>([]);
   let models = $state<import("./lib/types").ModelInfo[]>([]);
   let updateInfo = $state<UpdateInfo | null>(null);
@@ -133,6 +133,13 @@
   // 窗口模式：迷你与主窗互斥（后端 set_window_mode 会关掉另一个）。
   const setWindowMode = (mode: "main" | "floating") =>
     guard("切换窗口", () => api.setWindowMode(mode));
+
+  // 迷你窗尺寸（用户 2026-12-21 第 5 条）：后端校验范围并落盘，回读实际生效值。
+  const setFloatSize = (width: number, height: number) =>
+    guard("调整迷你窗大小", async () => {
+      const [w, h] = await api.setFloatingSize(width, height);
+      settings = { ...settings, floatingWidth: w, floatingHeight: h };
+    });
 
   // 开机自启：写注册表后回读真实状态，不靠本地猜测。
   const setAutostart = (enabled: boolean) =>
@@ -413,10 +420,13 @@
     {snap}
     {busy}
     {media}
+    floatingWidth={settings.floatingWidth}
+    floatingHeight={settings.floatingHeight}
     onsetanc={setAnc}
     onseteq={setEq}
     onmediacontrol={controlMedia}
     onwindowmode={setWindowMode}
+    onfloatsize={setFloatSize}
   />
 {:else}
   <MainView
@@ -430,6 +440,7 @@
     {models}
     onsearchmodels={searchModels}
     onwindowmode={setWindowMode}
+    onfloatsize={setFloatSize}
     launchAtStartup={launchStart}
     onautostart={setAutostart}
     onforget={forgetDevice}

@@ -11,6 +11,21 @@ use serde::{Deserialize, Serialize};
 /// 默认快捷键：与旧版硬编码值一致，升级不会改变手感。
 pub const DEFAULT_FLOATING_SHORTCUT: &str = "Ctrl+Alt+E";
 
+/// 默认升级源：本软件自己的 GitHub Release（用户 2026-12-21 要求「默认为该软件的 GitHub 仓库」）。
+///
+/// 仓库是公开的，未登录也能读 `releases/latest`；没有发布过版本时 GitHub 回 404，
+/// `update::check` 会把它翻译成「该仓库还没有发布任何版本」，不会谎报「已是最新」。
+pub const DEFAULT_UPDATE_FEED: &str =
+    "https://api.github.com/repos/Blackcat-guo/edifier-connect-next/releases/latest";
+
+/// 迷你窗默认尺寸（逻辑像素）。与 `tauri.conf.json` 的初始值保持一致。
+pub const DEFAULT_FLOATING_W: u32 = 320;
+pub const DEFAULT_FLOATING_H: u32 = 184;
+
+/// 迷你窗尺寸允许范围。太小会挤掉媒体行，太大就失去「迷你」的意义。
+pub const FLOATING_W_RANGE: (u32, u32) = (280, 560);
+pub const FLOATING_H_RANGE: (u32, u32) = (150, 420);
+
 /// 主题取值（需求 15）。`system` 跟随系统深浅色。
 pub const THEMES: [&str; 3] = ["dark", "light", "system"];
 
@@ -20,8 +35,8 @@ pub struct AppSettings {
     /// 显示/隐藏悬浮窗的全局快捷键（需求 8）。
     #[serde(default = "default_shortcut")]
     pub floating_shortcut: String,
-    /// 升级源地址（需求 14 预留）。留空 = 未配置，界面显示「未配置」而不是假装检查成功。
-    #[serde(default)]
+    /// 升级源地址（需求 14 预留）。默认指向本仓库的 GitHub Release。
+    #[serde(default = "default_update_feed")]
     pub update_feed: String,
     /// 「我的设备」列表（需求 11）：连上过的耳机按 MAC 记住，供再次连接 / 忘记。
     #[serde(default)]
@@ -42,6 +57,24 @@ pub struct AppSettings {
     /// 开机自启（写入 `HKCU\...\Run`）。默认关：改注册表要用户显式同意。
     #[serde(default)]
     pub launch_at_startup: bool,
+    /// 迷你窗宽度（逻辑像素）。用户 2026-12-21 第 5 条：迷你窗要能自己调大小。
+    #[serde(default = "default_floating_w")]
+    pub floating_width: u32,
+    /// 迷你窗高度（逻辑像素）。
+    #[serde(default = "default_floating_h")]
+    pub floating_height: u32,
+}
+
+fn default_floating_w() -> u32 {
+    DEFAULT_FLOATING_W
+}
+
+fn default_floating_h() -> u32 {
+    DEFAULT_FLOATING_H
+}
+
+fn default_update_feed() -> String {
+    DEFAULT_UPDATE_FEED.to_string()
 }
 
 fn default_theme() -> String {
@@ -76,28 +109,42 @@ impl Default for AppSettings {
     fn default() -> Self {
         Self {
             floating_shortcut: default_shortcut(),
-            update_feed: String::new(),
+            update_feed: default_update_feed(),
             known_devices: Vec::new(),
             theme: default_theme(),
             watermark: true,
             auto_standard_on_connect: true,
             auto_connect_last: true,
             launch_at_startup: false,
+            floating_width: DEFAULT_FLOATING_W,
+            floating_height: DEFAULT_FLOATING_H,
         }
     }
 }
 
 impl AppSettings {
-    /// 校验：快捷键必须能被解析；升级源留空合法；主题只能是三个已知值。
+    /// 校验：快捷键必须能被解析；升级源留空合法（表示关闭更新检查）；主题只能是三个已知值。
     pub fn validate(&self) -> Result<(), String> {
         validate_shortcut(&self.floating_shortcut)?;
         if !self.update_feed.is_empty() && !self.update_feed.starts_with("https://") {
-            return Err("升级源必须是 https:// 地址（留空表示未配置）".into());
+            return Err("升级源必须是 https:// 地址（留空表示关闭更新检查）".into());
         }
         if !THEMES.contains(&self.theme.as_str()) {
             return Err(format!(
                 "主题只能是 dark / light / system，收到 {}",
                 self.theme
+            ));
+        }
+        if !(FLOATING_W_RANGE.0..=FLOATING_W_RANGE.1).contains(&self.floating_width) {
+            return Err(format!(
+                "迷你窗宽度必须在 {}-{} 之间，收到 {}",
+                FLOATING_W_RANGE.0, FLOATING_W_RANGE.1, self.floating_width
+            ));
+        }
+        if !(FLOATING_H_RANGE.0..=FLOATING_H_RANGE.1).contains(&self.floating_height) {
+            return Err(format!(
+                "迷你窗高度必须在 {}-{} 之间，收到 {}",
+                FLOATING_H_RANGE.0, FLOATING_H_RANGE.1, self.floating_height
             ));
         }
         Ok(())
@@ -115,6 +162,19 @@ impl AppSettings {
         let before = self.known_devices.len();
         self.known_devices.retain(|d| !d.mac.eq_ignore_ascii_case(mac));
         self.known_devices.len() != before
+    }
+
+    /// 实际生效的升级源。
+    ///
+    /// 空串表示「用内置默认」，不是「关闭更新」——旧版存档里这一项恒为空，
+    /// 若把空当成关闭，升级到本版后所有老用户都收不到更新提示。
+    pub fn resolved_update_feed(&self) -> &str {
+        let t = self.update_feed.trim();
+        if t.is_empty() {
+            DEFAULT_UPDATE_FEED
+        } else {
+            t
+        }
     }
 }
 
@@ -218,11 +278,47 @@ mod tests {
     fn update_feed_must_be_https_or_empty() {
         let mut s = AppSettings::default();
         s.update_feed.clear();
-        assert!(s.validate().is_ok());
+        assert!(s.validate().is_ok(), "空串合法：表示用内置默认源");
         s.update_feed = "https://example.com/feed.json".into();
         assert!(s.validate().is_ok());
         s.update_feed = "http://example.com/feed.json".into();
         assert!(s.validate().is_err());
+    }
+
+    #[test]
+    fn empty_update_feed_falls_back_to_builtin_repo() {
+        // 用户 2026-12-21 第 2 条：升级源默认指向本软件的 GitHub 仓库。
+        // 旧存档里这一项是空串，必须解析成内置默认，而不是「关闭更新」。
+        assert_eq!(AppSettings::default().update_feed, DEFAULT_UPDATE_FEED);
+        let mut s = AppSettings::default();
+        s.update_feed.clear();
+        assert_eq!(s.resolved_update_feed(), DEFAULT_UPDATE_FEED);
+        s.update_feed = "https://example.com/feed.json".into();
+        assert_eq!(s.resolved_update_feed(), "https://example.com/feed.json");
+        let old = r#"{"floatingShortcut":"Ctrl+Alt+E","updateFeed":""}"#;
+        let parsed: AppSettings = serde_json::from_str(old).expect("旧存档要能解析");
+        assert_eq!(parsed.resolved_update_feed(), DEFAULT_UPDATE_FEED);
+    }
+
+    #[test]
+    fn floating_size_defaults_and_range_are_enforced() {
+        // 用户 2026-12-21 第 5 条：迷你窗要能调大小，所以尺寸进设置。
+        let mut s = AppSettings::default();
+        assert_eq!(s.floating_width, DEFAULT_FLOATING_W);
+        assert_eq!(s.floating_height, DEFAULT_FLOATING_H);
+        s.floating_width = FLOATING_W_RANGE.0;
+        s.floating_height = FLOATING_H_RANGE.1;
+        assert!(s.validate().is_ok(), "边界值应被接受");
+        s.floating_width = FLOATING_W_RANGE.0 - 1;
+        assert!(s.validate().is_err(), "过窄必须拒绝，否则媒体行会被挤掉");
+        s.floating_width = DEFAULT_FLOATING_W;
+        s.floating_height = FLOATING_H_RANGE.1 + 1;
+        assert!(s.validate().is_err(), "过高必须拒绝");
+        // 旧存档没有这两个字段，要退化成默认值而不是解析失败。
+        let old = r#"{"floatingShortcut":"Ctrl+Alt+E"}"#;
+        let parsed: AppSettings = serde_json::from_str(old).expect("旧存档要能解析");
+        assert_eq!(parsed.floating_width, DEFAULT_FLOATING_W);
+        assert_eq!(parsed.floating_height, DEFAULT_FLOATING_H);
     }
 
     #[test]
@@ -239,6 +335,8 @@ mod tests {
             auto_standard_on_connect: false,
             auto_connect_last: false,
             launch_at_startup: true,
+            floating_width: 420,
+            floating_height: 300,
         };
         save(&dir, &s).unwrap();
         assert_eq!(load(&dir), s);

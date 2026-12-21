@@ -106,6 +106,10 @@ export interface Settings {
   autoConnectLast: boolean;
   /** 是否已写开机自启（界面以 launch_at_startup_state 的真实注册表值为准）。 */
   launchAtStartup: boolean;
+  /** 迷你窗宽度（逻辑像素，280-560）。用户 2026-12-21 第 5 条：迷你窗要能调大小。 */
+  floatingWidth: number;
+  /** 迷你窗高度（逻辑像素，150-420）。 */
+  floatingHeight: number;
 }
 
 /** 一台连过的耳机（与 Rust `settings::KnownDevice` 对齐）。 */
