@@ -508,9 +508,47 @@ pnpm tauri android build --apk --debug --target aarch64
 4. **能力位没有的开关必须置灰 + 说明原因**，不要让用户点了没反应（本轮把定时关机、软关机、倒计时都按能力位置灰了）。
 5. **删功能要删干净**：UI 按钮 → `api.ts` → IPC 命令 → `generate_handler!` → `StateDto` 字段 → 前端 `types.ts` → 后端实现 → 诊断 CLI，缺一处就会留下「按钮没了但命令还在」或「字段还在但没人填」。
 
-### 14.6 仍未做
+### 14.6 本轮遗留（第 1–3 项已在 §15 完成）
 
-1. 本机 MSI 尚未用本轮源码重建（当前 `target\release\bundle\msi\EDIFIER Connect Next_0.1.0_x64_en-US.msi` 是 08:31 的旧产物）。
-2. CI 已改为只构建 Windows（`build.yml` 删掉 android job），但**尚未推送验证**。
-3. 真机复测：本轮改动（`flush_now` 即时收发、倒计时门控、自启状态）都只过了编译与单测，**没有对着耳机跑 CDP 脚本**。
+1. ~~本机 MSI 尚未用本轮源码重建~~ → 已重建（§15.2）。
+2. ~~CI 只构建 Windows 但尚未推送验证~~ → 已推送并全绿（§15.2）。
+3. ~~真机复测~~ → 已用 CDP 脚本对真机验收（§15.2）。
 4. 桌面歌词（需求 17）仍未做。
+
+## 15. 2026-12-21 第二轮：用户 6 条反馈（UI/行为）
+
+用户反馈（m02683）逐条落点与验收方式。**全部经 CDP 真机脚本验收**（W820NB 已连接，`scripts/cdp-round14.mjs` 26/26）。
+
+| # | 反馈 | 改法 | 位置 |
+|---|---|---|---|
+| 1 | 「耳机软关机」按钮漂在卡片外 | 改为「立即关机」并入「倒计时关机」卡按钮组，删掉孤立的右对齐 `<div>` | `MainView.svelte`（`#btn-shutdown`） |
+| 2 | 升级源要默认指向本仓库 | `DEFAULT_UPDATE_FEED` 常量 + `resolved_update_feed()`；**空串回落到默认**而不是「关闭更新」——旧存档里是 `""`，按「关闭」处理会让老用户静默失去更新提示 | `settings.rs`、`commands.rs::get_update_info/check_update` |
+| 3 | 「可调增益环境声」名字怪 | 组 13 第 3 档显示名改「环境声模式」；**只改本机取证过的组 13**，其余组保持官方转录名 | `core/src/tables.rs` |
+| 4 | 人声增强点了没反应 | 根因是预设 `lockAnc` 每 2 s 把档位改回；改为**锁定跟随应用内切档**（`set_anc_level` 成功后更新 `preset.anc_level` 并落盘），锁定只防耳机按键切走 | `commands.rs::set_anc_level` |
+| 5 | 迷你窗要能改大小 | 三档预设 300×168 / 320×184 / 380×236，存 `settings.floating_width/height`；主窗设置卡与迷你窗 ⤢ 按钮都能切 | `settings.rs`、`commands.rs::set_floating_size`、`FloatingView.svelte` |
+| 6 | 迷你窗布局 + 电量圆环 | 重写：电量环（conic-gradient，环径随窗高 46/54/64）+ 型号 + 降噪/音效名 + 媒体行 + 档位 pills；三档均无溢出 | `FloatingView.svelte` |
+
+### 15.1 本轮纪律
+
+1. **「点了没反应」先做阴性对照再改代码**：本轮先临时关掉 `lockAnc` 逐档验证，确认设备四档都正常、问题在预设锁定逻辑，才动 `set_anc_level`。没有这一步就会去改协议层。
+2. **锁定类功能要区分「谁改的」**：耳机侧按键改 → 要纠正；应用内主动点 → 不该纠正，且应更新锁定目标。否则用户会认为按钮坏了。
+3. **迷你窗尺寸不要靠拖边框**：`decorations:false` + `transparent:true` 的窗口边角很难命中，给预设档位按钮更可靠（`tauri.conf.json` 仍保持 `resizable:false`）。
+4. **量迷你窗尺寸必须先切到 floating 模式**：隐藏态 `innerHeight` 读 154，显示后才是 184。脚本断言尺寸前先 `set_window_mode('floating')`。
+5. **CDP 断言首跑可能早于页面 sync**：`shutdownBtnExists:false` / `ancButtons:null` 多为时序，重跑即通过；持续为 null 才是真缺陷。
+
+### 15.2 本轮门禁（实测）
+
+- `cargo test -p edifier-core` → **95 passed**
+- `cargo test -p edifier-connect-next` → **48 passed, 1 ignored**
+- `pnpm run check` → **0 errors, 0 warnings**
+- `pnpm run build` → 119 modules，`index-bRNS8-d7.css` 24.17 kB、`index-DNUoacps.js` 104.70 kB
+- `pnpm tauri build --ci` → MSI 4.41 MiB / exe 12.72 MiB（11:30）
+- CDP：`cdp-round14.mjs` **26/26**、`cdp-theme.mjs` ALL PASS、`cdp-media.mjs` 6/6、`cdp-game-info.mjs` 13/13、`cdp-switch-latency.mjs` 177 ms
+- CI run `50721688873`（commit `e186088`）→ **completed success**，产物 `edifier-connect-next-windows-x64` 4.33 MB
+
+### 15.3 仍未做
+
+1. 桌面歌词（需求 17）仍未做。
+2. 升级渠道顺利路径（真清单 + 真安装包 → 下载 → sha256 → 启动安装器）未端到端验证。
+3. 托盘原生菜单点按仍未做 UI 自动化。
+4. Android 版按用户要求推迟（「我到时候会叫你做安卓app」）。
