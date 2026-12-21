@@ -583,3 +583,34 @@ pnpm tauri android build --apk --debug --target aarch64
 3. **真机刚切过 ANC 后的一小段时间里 EQ 写不进去**（设备侧行为）：`cdp-round15.mjs` 先测音效再测降噪；顺序反了会误报「点音效没反应」。
 4. **改 UI 文案要同步测试脚本**：把「降噪模式」改「模式」时，`cdp-round14.mjs`/`cdp-round15.mjs` 里按文本找卡片的 `find(...includes('降噪模式'))` 要改成 `querySelector('h2').textContent.startsWith('模式')`；`cdp-game-info.mjs` 的「UI 标出双设备不支持」断言在移除后要改成「不再显示双设备连接」。
 5. **本机有捆绑 Python（Pillow 12.3.0）**：`load_workspace_dependencies` 给的 `python.exe` 可用（PATH 上没有 `python`）；`pnpm` 在 `C:\Users\84561\AppData\Roaming\npm\pnpm.cmd`，要先加 PATH。
+
+## 17. 2026-12-21 第四轮：组 13 只留三种模式 + 经典链路的 SPP 快路径
+
+用户原话（m05778）：「1.我再说一遍没有人声增强模式，只有标准，降噪，环境声三种模式。2.有线连接的时候依然使用蓝牙对耳机进行操控这个好像已经实现了。」
+
+### 17.1 组 13 只保留三档
+
+- `core/src/tables.rs` 组 13 从四档改为三档：`1 标准 / 2 降噪 / 3 环境声模式`，删掉 `anc(4, "人声增强")`。
+- 依据是**用户对真机模式集的确认**（耳机自身的模式循环里没有第 4 档）。协议层 level 4 确实能被写入（此前阴性对照验证过），但那一档不是用户可见模式，继续在 UI 里展示等于编了个不存在的模式。`docs/PROTOCOL_*.md` 是 APK 官方组表的转录，保持原样不改（那是取证材料，不是本设备的模式集声明）。
+- 同步：`tables.rs` 测试 `w820nb_anc_group_13_matches_official_table` 断言 `anc_name(13,4)==None`；`MainView.svelte` 未连接时的预设回退表第 3 档改「环境声模式」；`cdp-round14.mjs` 的「手动切档不被锁定改回」改为通用逻辑（任选一个与当前不同的档位，不再依赖某一档名）；`cdp-round15.mjs` 预设卡按钮数断言 8 → 7。
+
+### 17.2 快速连接：经典链路已连接时直连 SPP
+
+用户问「有没有可以快速连接的方法？」（m05711）。原来 `Engine::connect` 一律先 BLE 两轮扫描（18 s + 8 s + 1.2 s 间隔）再退 SPP，最坏要 27 s 才开始试经典链路；而 Windows 已经用经典蓝牙在放音乐时 BLE 广播常常稀疏甚至扫不到，用户看到的就是「连不上/很慢」。
+
+现在开头加一条快路径：`winble::rfcomm::classic_connected(mac) == Some(true)` 时**先**走 `connect_spp`（RFCOMM 建链 + 一条 `0xD8` 验证，通常 1–3 s），失败再回落到原来的 BLE 扫描顺序。插 USB 线时 `fConnected=false`，仍走 BLE 优先，不会破坏「有线时用 BLE 控制」。
+
+实测：启动到 `get_state.connected=true` **4.2 s**（同一台机器、同一只耳机，改前 45 s 预算耗尽仍失败）。
+
+### 17.3 有线时用蓝牙控制
+
+需求 3 已于 2026-10-23 端到端验收（插线/拔线/插回三态控制在线、60 s 掉链 0 次，§4.1），无需新开发；本次用户也确认「好像已经实现了」。
+
+### 17.4 本轮门禁（实测）
+
+- `cargo test -p edifier-core` → **95 passed**
+- `cargo test -p edifier-connect-next` → **48 passed, 1 ignored**
+- `pnpm run check` → **0 errors, 0 warnings**
+- `pnpm --dir app tauri build --ci` → 单文件 exe **13,374,464 B**（13:41:35）
+- CDP：`cdp-round15.mjs` **26/26**、`cdp-round14.mjs` **26/26**、`cdp-theme.mjs` ALL PASS、`cdp-media.mjs` **6/6**、`cdp-game-info.mjs` **13/13**、`cdp-switch-latency.mjs` 359 ms（含设备回包）
+- 真机 `get_state.ancModes` = `["标准","降噪","环境声模式"]`，`supportsShutdown=true`

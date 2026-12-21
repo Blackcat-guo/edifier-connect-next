@@ -183,7 +183,7 @@
       : [
           { level: 1, name: "标准", adjustableGain: false },
           { level: 2, name: "降噪", adjustableGain: false },
-          { level: 3, name: "环境声", adjustableGain: true },
+          { level: 3, name: "环境声模式", adjustableGain: true },
         ]
   );
   const presetEqOptions = $derived(

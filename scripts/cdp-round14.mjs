@@ -147,22 +147,25 @@ const ancNames = await evalJs(`(() => {
 check('③ 组 13 第 3 档显示「环境声模式」', Array.isArray(ancNames) && ancNames.includes('环境声模式'), JSON.stringify(ancNames));
 check('③ 旧名「可调增益环境声」不再出现', !(text || '').includes('可调增益环境声'));
 
-if (state.connected && Array.isArray(ancNames) && ancNames.includes('人声增强')) {
-  // ④ 人声增强：预设开着锁定时点它也必须留得住（锁定目标跟着改）
+if (state.connected && Array.isArray(ancNames) && ancNames.length >= 2) {
+  // ④ 手动切档：预设开着锁定时点它也必须留得住（锁定目标跟着改）
   const before = await inv('get_state');
-  await evalJs(`(() => {
-    const sec = [...document.querySelectorAll('section.card')].find(s => s.querySelector('h2')?.textContent.trim().startsWith('模式'));
-    [...sec.querySelectorAll('button.pill')].find(b => b.textContent.trim() === '人声增强').click();
-  })()`);
-  await sleep(3500);
-  const after = await inv('get_state');
-  check('④ 人声增强点击后档位保持（不被预设锁定改回）', after.ancLevel === 4, `${before.ancName} -> ${after.ancName}`);
-  if (before.ancLevel !== null) {
-    await inv('set_anc_level', { level: before.ancLevel, progress: null });
-    await sleep(800);
+  const target = (state.ancModes || []).find((m) => m.level !== before.ancLevel);
+  if (target) {
+    await evalJs(`(() => {
+      const sec = [...document.querySelectorAll('section.card')].find(s => s.querySelector('h2')?.textContent.trim().startsWith('模式'));
+      [...sec.querySelectorAll('button.pill')].find(b => b.textContent.trim() === ${JSON.stringify(target.name)}).click();
+    })()`);
+    await sleep(3500);
+    const after = await inv('get_state');
+    check('④ 手动切档后档位保持（不被预设锁定改回）', after.ancLevel === target.level, `${before.ancName} -> ${after.ancName}`);
+    if (before.ancLevel !== null) {
+      await inv('set_anc_level', { level: before.ancLevel, progress: null });
+      await sleep(800);
+    }
   }
 } else {
-  console.log('SKIP  ④ 人声增强：耳机未连接或该组无此档');
+  console.log('SKIP  ④ 手动切档：耳机未连接或可用档位不足');
 }
 
 const sizeBtns = await evalJs(`[...document.querySelectorAll('button[id^="btn-float-size-"]')].map(b => b.textContent.trim())`);

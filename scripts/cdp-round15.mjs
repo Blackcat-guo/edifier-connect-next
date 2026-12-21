@@ -174,7 +174,7 @@ const presetLayout = await evalJs(`(() => {
   return { n: bs.length, tops, hasAncLabel: s.textContent.includes('降噪档位'), hasEqLabel: s.textContent.includes('音效预设'), span: tops.length > 1 ? tops[tops.length-1] - tops[0] : 0 };
 })()`);
 check('⑥ 预设卡有「降噪档位」「音效预设」两组标签', presetLayout?.hasAncLabel === true && presetLayout?.hasEqLabel === true);
-check('⑥ 8 个档位按钮分成两行（不再挤一行）', presetLayout?.n === 8 && presetLayout?.tops?.length === 2 && presetLayout?.span >= 40, JSON.stringify(presetLayout));
+check('⑥ 7 个档位按钮分成两行（不再挤一行）', presetLayout?.n === 7 && presetLayout?.tops?.length === 2 && presetLayout?.span >= 40, JSON.stringify(presetLayout));
 
 // ---------- ⑧ 新 logo 已在界面里 ----------
 const logo = await evalJs(`(() => { const i = document.querySelector('header img[src="/logo.svg"]'); return i ? { nw: i.naturalWidth, h: Math.round(i.getBoundingClientRect().height) } : null; })()`);

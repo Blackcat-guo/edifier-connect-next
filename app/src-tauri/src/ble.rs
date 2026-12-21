@@ -445,6 +445,21 @@ impl Engine {
     pub async fn connect(&self, address: &str) -> Result<(BtleLink, Dialect, u8, String), String> {
         let mac = winble::parse_mac(address)
             .ok_or_else(|| format!("地址无法解析成 MAC：{address}"))?;
+        // 快路径：Windows 已经用经典蓝牙连着这副耳机（在放音乐）时，RFCOMM 建链
+        // 只要几百毫秒；而 BLE 广播在这种状态下经常稀疏甚至扫不到，按下面的两轮
+        // 扫描顺序会先白等 26 s。用户 2026-12-21 问「有没有快速连接的方法」，
+        // 这条是最有效的：连着经典链路就直连 SPP，失败再退回扫描。
+        if winble::rfcomm::classic_connected(mac) == Some(true) {
+            match Self::connect_spp(mac, address).await {
+                Ok(v) => {
+                    eprintln!("[link] 经典链路已连接，走 SPP 快路径建链成功");
+                    return Ok(v);
+                }
+                Err(e) => {
+                    eprintln!("[link] 经典链路已连接但 SPP 建链失败（{e}），改走 BLE 扫描");
+                }
+            }
+        }
         // BLE 优先，最多试两轮。
         //
         // 为什么重试而不是一次定生死：用户报「BLE 通道老是不可用」，而失败原因几乎都是
