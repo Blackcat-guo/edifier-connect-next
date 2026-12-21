@@ -688,7 +688,7 @@ pnpm tauri android build --apk --debug --target aarch64
 - `cargo test -p edifier-core` → 95 passed
 - `cargo test -p edifier-connect-next` → **65 passed, 1 ignored**（新增 `player_label_recognizes_mainstream_players`、settings `player_and_lyric_offset_fields_are_validated` 与旧存档默认值断言）
 - `pnpm --dir app run check` → 0 errors 0 warnings
-- `pnpm --dir app tauri build --ci` → 单文件 exe 13,776,384 B（17:23）
+- `pnpm --dir app tauri build --ci` → 单文件 exe 13,776,896 B（17:49:56）
 - **`cdp-round17.mjs` → 32/32**：自动进音乐模式 / 小圆环位置尺寸 / 三行歌词 / ▲▼ 翻页 / ↑↓ / 滚轮 / 回到当前 / 设备按钮 / 暂停退出+恢复进入 / 无歌词降级 / 关自动模式 / 播放器识别与指定+不存在回落 / 偏移按钮
 - 回归（停掉 Chrome 让媒体为空，即设备模式）：`cdp-round14.mjs` 26/26、`cdp-round15.mjs` 26/26、`cdp-round16.mjs` 26/26、`cdp-theme.mjs` ALL PASS、`cdp-game-info.mjs` 13/13、`cdp-round16b.mjs`（播放中、音乐模式）10/10
 
