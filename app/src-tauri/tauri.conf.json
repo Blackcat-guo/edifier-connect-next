@@ -28,12 +28,16 @@
         "label": "floating",
         "title": "EDIFIER 悬浮窗",
         "width": 320,
-        "height": 184,
+        "height": 196,
         "decorations": false,
         "transparent": true,
         "alwaysOnTop": true,
         "skipTaskbar": true,
-        "resizable": false,
+        "resizable": true,
+        "minWidth": 300,
+        "minHeight": 188,
+        "maxWidth": 560,
+        "maxHeight": 420,
         "visible": false,
         "url": "index.html#/floating"
       }

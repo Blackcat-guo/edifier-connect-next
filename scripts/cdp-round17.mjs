@@ -77,13 +77,21 @@ if (!media0?.available || !media0?.playing) {
   process.exit(0);
 }
 
-// ── 准备歌词：6 句，覆盖 5.5 s 的测试音频 ────────────────────────────────
+// ── 准备歌词：6 句按曲目时长铺开（短测试音频 1 s 一句，真实歌曲 20 s+ 一句）──
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'edifier-lrc8-'));
 const safe = String(media0.title).replace(/[\\/:*?"<>|]/g, '_');
 const LINES = ['第一句歌词', '第二句歌词', '第三句歌词', '第四句歌词', '第五句歌词', '第六句歌词'];
+const dur = Number(media0.durationMs) || 6000;
+const stepMs = Math.max(1000, Math.min(20000, Math.floor(dur / 8)));
+const stamp = (ms) => {
+  const m = Math.floor(ms / 60000);
+  const s = Math.floor((ms % 60000) / 1000);
+  const cs = Math.floor((ms % 1000) / 10);
+  return `[${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}.${String(cs).padStart(2, '0')}]`;
+};
 fs.writeFileSync(
   path.join(dir, `${safe}.lrc`),
-  LINES.map((t, i) => `[00:0${i}.00]${t}`).join('\n') + '\n',
+  LINES.map((t, i) => `${stamp(i * stepMs)}${t}`).join('\n') + '\n',
   'utf8'
 );
 const savedDir = await invResult('set_settings', { settings: { ...settings0, lyricsDir: dir, musicModeAuto: true } });
@@ -205,7 +213,9 @@ if (!floatT) {
   await f.ev(`window.dispatchEvent(new KeyboardEvent('keydown', { key: 'ArrowUp', bubbles: true }))`);
   await sleep(350);
   let k2 = JSON.parse(await probe());
-  check('按 ↑ 翻回上一句', k2.lyric === r.lyric, `${k1.lyric} -> ${k2.lyric}`);
+  // 不能断言「等于最初那一句」：歌词随播放前进，↑ 回到的是**当前**那一句。
+  // 正确的判据是「相对 k1 往回走了」——即不等于 k1，且仍是有效歌词行。
+  check('按 ↑ 往回翻一句', k2.lyric !== k1.lyric && LINES.includes(k2.lyric), `${k1.lyric} -> ${k2.lyric}`);
 
   // 滚轮向下翻页
   await f.ev(`(() => { const el = document.querySelector('#music-lyrics'); el.dispatchEvent(new WheelEvent('wheel', { deltaY: 120, bubbles: true, cancelable: true })); return true; })()`);
@@ -227,6 +237,10 @@ if (!floatT) {
   await sleep(1200);
   let pz = JSON.parse(await probe());
   check('暂停播放后留在/回到设备界面', pz.mode === 'device', `mode=${pz.mode}`);
+  // 先手动切回音乐页再恢复播放：这样断言的是「播放状态变化会重置手动视图」，
+  // 而不是「手动停在设备页时会不会被自动拽回去」（后者按设计不该发生）。
+  await f.ev(`(() => { const b = document.querySelector('#btn-music-view'); if (b) b.click(); return !!b; })()`);
+  await sleep(300);
   await inv('media_control', { action: 'toggle' });
   await sleep(3800); // 等前端 3 s 的媒体轮询拿到「正在播放」
   let rs = JSON.parse(await probe());

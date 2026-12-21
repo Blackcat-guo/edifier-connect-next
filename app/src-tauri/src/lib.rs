@@ -18,6 +18,12 @@ mod commands;
 mod media;
 // 歌词：本地 .lrc 解析 + 按标题找文件（悬浮窗歌词显示）。
 mod lyrics;
+// 在线歌词：本地没有时联网取词（网易云 → LRCLIB），命中后落盘缓存。
+mod lyrics_online;
+// 系统音量（WASAPI 默认渲染端点）。SMTC 没有音量接口，能真正改响度的只有它。
+mod volume;
+// 迷你窗窗口行为：可拖动改大小（带上下限）、贴边吸附、记住尺寸。
+mod floating;
 // 空闲回收：两窗都隐藏一段时间后销毁 webview 释放内存，需要时再重建。
 mod reclaim;
 mod preset;
@@ -227,6 +233,21 @@ pub fn run() {
         // 并广播一条提示，避免用户以为程序已经退出。
         // 悬浮窗不拦：它是附带窗口，关掉就该关掉。
         .on_window_event(|window, event| {
+            // 迷你窗：用户拖动改大小要记住（并夹到上下限内），拖到屏幕边缘要吸附。
+            if window.label() == "floating" {
+                match event {
+                    tauri::WindowEvent::Resized(size) => {
+                        let scale = window.scale_factor().unwrap_or(1.0);
+                        let w = (f64::from(size.width) / scale).round() as u32;
+                        let h = (f64::from(size.height) / scale).round() as u32;
+                        crate::floating::remember_size(window.app_handle(), w, h);
+                    }
+                    tauri::WindowEvent::Moved(_) => {
+                        crate::floating::snap_to_edge(window);
+                    }
+                    _ => {}
+                }
+            }
             if let tauri::WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == "main" {
                     api.prevent_close();
@@ -718,6 +739,11 @@ pub fn run() {
             commands::get_media_info,
             commands::list_media_sessions,
             commands::media_control,
+            commands::media_seek,
+            commands::get_volume,
+            commands::set_volume,
+            commands::set_volume_muted,
+            commands::floating_metrics,
             commands::get_lyrics,
             commands::import_background,
             commands::read_background,

@@ -383,26 +383,66 @@ pub async fn list_media_sessions(
 
 /// 读当前这首歌的歌词（悬浮窗歌词显示，用户 2026-12-21 第 5 条）。
 ///
-/// 目录来自设置；标题/歌手取当前 SMTC 会话。没配目录、没找到文件都返回空歌词
-/// （不是错误）——界面据此显示「未找到歌词」，而不是弹红条。
+/// 四级回退，`source` 字段告诉界面这一份是从哪来的：
+/// 1. `local` —— 设置里的歌词目录（用户自己放的，最可信）
+/// 2. `cache` —— 之前联网取到并落盘的
+/// 3. `online` —— 刚联网取到（网易云 → LRCLIB），并已落盘
+/// 4. 都没有 → 空歌词（`source` 为 `none`），界面显示歌名而不是假歌词
+///
+/// 联网只在 1、2 都未命中且设置允许时发生；只发送歌名与歌手。
 #[tauri::command]
 pub async fn get_lyrics(state: State<'_, AppState>) -> Result<crate::lyrics::Lyrics, String> {
-    let (dir, preferred) = {
+    let (dir, preferred, online_ok, config_dir) = {
         let s = state.settings.lock().await;
-        (s.lyrics_dir.clone(), s.preferred_player.clone())
+        (
+            s.lyrics_dir.clone(),
+            s.preferred_player.clone(),
+            s.online_lyrics,
+            state.config_dir.to_path_buf(),
+        )
     };
-    if dir.trim().is_empty() {
-        return Ok(crate::lyrics::Lyrics::default());
-    }
     let info = crate::media::snapshot(&preferred).await;
-    let Some(title) = info.title else {
+    let Some(title) = info.title.clone() else {
         return Ok(crate::lyrics::Lyrics::default());
     };
-    let path = std::path::PathBuf::from(dir.trim());
-    if !path.is_dir() {
-        return Err(format!("歌词目录不存在：{}", path.display()));
+    let artist = info.artist.clone();
+
+    // ① 本地目录
+    let local_dir = dir.trim();
+    if !local_dir.is_empty() {
+        let path = std::path::PathBuf::from(local_dir);
+        if path.is_dir() {
+            let hit = crate::lyrics::load(&path, &title, artist.as_deref());
+            if !hit.lines.is_empty() {
+                return Ok(hit.with_source("local"));
+            }
+        }
+        // 目录不存在不再报错：下面还有缓存与联网两级，报错只会让界面弹红条。
     }
-    Ok(crate::lyrics::load(&path, &title, info.artist.as_deref()))
+
+    // ② 缓存
+    if let Some(hit) = crate::lyrics_online::from_cache(&config_dir, &title, artist.as_deref()) {
+        return Ok(hit.with_source("cache"));
+    }
+
+    // ③ 联网（用户可在设置里关掉）
+    if !online_ok {
+        return Ok(crate::lyrics::Lyrics::default());
+    }
+    let cfg = config_dir.clone();
+    let t = title.clone();
+    let a = artist.clone();
+    let dur = info.duration_ms;
+    let fetched = tokio::task::spawn_blocking(move || {
+        crate::lyrics_online::fetch_online(&cfg, &t, a.as_deref(), dur)
+    })
+    .await
+    .ok()
+    .flatten();
+    Ok(match fetched {
+        Some(hit) => hit.with_source("online"),
+        None => crate::lyrics::Lyrics::default(),
+    })
 }
 
 /// 把一张本地图片复制进配置目录的 `backgrounds/`，返回落地文件名。
@@ -498,6 +538,41 @@ pub async fn read_background(
 pub async fn media_control(action: String, state: State<'_, AppState>) -> Result<(), String> {
     let preferred = state.settings.lock().await.preferred_player.clone();
     crate::media::control(&action, &preferred).await
+}
+
+/// 跳到指定播放位置（进度条拖动）。
+#[tauri::command]
+pub async fn media_seek(
+    position_ms: u64,
+    state: State<'_, AppState>,
+) -> Result<(), String> {
+    let preferred = state.settings.lock().await.preferred_player.clone();
+    crate::media::seek(position_ms, &preferred).await
+}
+
+/// 迷你窗的窗口度量：当前尺寸、上下限、是否可调整大小。
+/// 给设置页显示「能拖到多大」与测试断言用。
+#[tauri::command]
+pub fn floating_metrics(app: AppHandle) -> Result<crate::floating::FloatingMetrics, String> {
+    crate::floating::metrics(&app).ok_or_else(|| "悬浮窗当前不存在".to_string())
+}
+
+/// 读系统音量（默认渲染端点）。
+#[tauri::command]
+pub async fn get_volume() -> Result<crate::volume::VolumeInfo, String> {
+    crate::volume::read().await
+}
+
+/// 设置系统音量（0.0 – 1.0）。
+#[tauri::command]
+pub async fn set_volume(level: f32) -> Result<crate::volume::VolumeInfo, String> {
+    crate::volume::set_level(level).await
+}
+
+/// 系统静音开关。
+#[tauri::command]
+pub async fn set_volume_muted(muted: bool) -> Result<crate::volume::VolumeInfo, String> {
+    crate::volume::set_muted(muted).await
 }
 
 /// 开/关常驻通知（需求 10：通知栏切降噪 + 显示采样率）。
@@ -1301,6 +1376,9 @@ fn show_floating_only(app: &AppHandle) -> Result<bool, String> {
         eprintln!("[floating] 窗口正在重建，稍后自动显示");
         return Ok(true);
     };
+    // 用户 2026-12-21：悬浮窗要能拖动改大小（最小 300×168、最大 560×420）。
+    // 每次显示都重申一次约束：窗口可能刚被空闲回收重建过。
+    crate::floating::apply_limits(&win);
     // 显式定尺寸：只靠 tauri.conf.json 时本机实测会出现「配置 184、运行时 154」的漂移，
     // 媒体行会被挤到窗口外。show 前后各设一次，见 `apply_floating_size` 注释。
     let (w, h) = floating_dims(app);

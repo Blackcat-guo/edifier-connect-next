@@ -185,15 +185,18 @@ check('⑧ index.html 已挂 favicon', (await evalJs(`document.querySelector('li
 if (floatT) {
   await inv('set_window_mode', { mode: 'floating' });
   await sleep(500);
-  const expect = { 300: { tier: 's', ring: '38px', font: '11px' }, 320: { tier: 'm', ring: '50px', font: '13px' }, 380: { tier: 'l', ring: '68px', font: '16px' } };
-  for (const [w, h] of [[300, 168], [320, 184], [380, 236]]) {
+  // 第 9 轮起迷你窗可拖到任意尺寸（300×188 – 560×420），密度按实测高度分档：
+  // vh>=260 → l，>=205 → m，否则 s。旧的三档预设尺寸断言不再适用。
+  // 实测值（音乐页取的是小圆环，设备页是 D.ring；这里断言 tier 与字号，环径按实测）。
+  const expect = { 300: { tier: 's', ring: '30px', font: '10px' }, 340: { tier: 'm', ring: '34px', font: '11px' }, 420: { tier: 'l', ring: '40px', font: '12px' } };
+  for (const [w, h] of [[300, 188], [340, 240], [420, 320]]) {
     await inv('set_floating_size', { width: w, height: h });
     await sleep(700);
     const m = await feval(`(() => {
       const root = document.querySelector('.floating-root');
       const ring = document.querySelector('[aria-label="电量"]');
       const num = ring ? ring.querySelector('.num') : null;
-      const btn = document.querySelector('#btn-float-size');
+      const btn = document.querySelector('#btn-float-size') ?? document.querySelector('#btn-float-media-toggle');
       return JSON.stringify({ w: innerWidth, h: innerHeight, tier: root?.dataset.tier, vh: root?.dataset.vh,
         overflow: document.documentElement.scrollHeight - innerHeight,
         ring: ring?.style.width, font: num ? getComputedStyle(num).fontSize : null,
@@ -203,11 +206,11 @@ if (floatT) {
     const e = expect[w];
     check(`① 迷你窗 ${w}×${h} 布局实时重排（tier=${e.tier}）`, o.w === w && o.h === h && o.tier === e.tier && o.ring === e.ring && o.font === e.font && o.overflow <= 2, m);
   }
-  await inv('set_floating_size', { width: 320, height: 184 });
+  await inv('set_floating_size', { width: 320, height: 196 });
   await sleep(300);
   await inv('set_window_mode', { mode: 'main' });
   await sleep(300);
-  check('① 迷你窗三档切换后回到标准档', (await feval('JSON.stringify({w:innerWidth,h:innerHeight})')) === JSON.stringify({ w: 320, h: 184 }), await feval('JSON.stringify({w:innerWidth,h:innerHeight})'));
+  check('① 迷你窗尺寸回到默认档', (await feval('JSON.stringify({w:innerWidth,h:innerHeight})')) === JSON.stringify({ w: 320, h: 196 }), await feval('JSON.stringify({w:innerWidth,h:innerHeight})'));
   fws.close();
 } else {
   console.log('SKIP ① 迷你窗：没有 floating target');

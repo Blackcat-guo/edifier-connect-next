@@ -107,9 +107,15 @@ check('自启复选框 == 注册表真实状态', chk === regState, `ui=${chk} r
 if (state.connected) {
   await inv('set_countdown', { minutes: 2 });
   await sleep(1200);
-  const t1 = await evalJs(`document.body.innerText.match(/(\\d{1,2}:\\d{2})/)?.[1] || null`);
+  // 只取倒计时卡片里的标签：页面上还有进度条时间（也是 m:ss），全文正则会取错。
+  const readCountdown = `(() => {
+    const sec = [...document.querySelectorAll('section.card')].find(s => s.querySelector('h2')?.textContent.trim().includes('倒计时'));
+    const m = sec?.innerText.match(/(\\d{1,2}:\\d{2})/);
+    return m ? m[1] : null;
+  })()`;
+  const t1 = await evalJs(readCountdown);
   await sleep(2200);
-  const t2 = await evalJs(`document.body.innerText.match(/(\\d{1,2}:\\d{2})/)?.[1] || null`);
+  const t2 = await evalJs(readCountdown);
   check('倒计时标签在本地走秒', !!t1 && !!t2 && t1 !== t2, `${t1} -> ${t2}`);
   await inv('cancel_countdown');
   // current_countdown 是后端私有函数，IPC 上只能通过 get_state 的字段读。
@@ -169,7 +175,9 @@ if (state.connected && Array.isArray(ancNames) && ancNames.length >= 2) {
 }
 
 const sizeBtns = await evalJs(`[...document.querySelectorAll('button[id^="btn-float-size-"]')].map(b => b.textContent.trim())`);
-check('⑤ 主窗有迷你窗三档尺寸按钮', Array.isArray(sizeBtns) && sizeBtns.length === 3, JSON.stringify(sizeBtns));
+// 用户 2026-12-21 第 9 轮：不再用预设档位，改成拖边框调整大小。这里断言设置卡说明了新的可拖动行为。
+  const sizeHint = await evalJs(`document.querySelector('#floating-size-now')?.textContent.trim() ?? null`);
+  check('⑤ 主窗设置卡说明迷你窗可拖动改大小', !!sizeHint && /\d+\s*[×x]\s*\d+/.test(sizeHint), JSON.stringify({ hint: sizeHint }));
 
 if (floatT) {
   const fws = new WebSocket(floatT.webSocketDebuggerUrl);
@@ -205,13 +213,17 @@ if (floatT) {
   check('⑥ 迷你窗内容不溢出', typeof overflow === 'number' && overflow <= 2, `overflow=${overflow}`);
 
   const hasSizeBtn = await feval(`!!document.querySelector('#btn-float-size')`);
-  check('⑤ 迷你窗内有尺寸切换按钮', hasSizeBtn === true);
-
+  // 第 9 轮起迷你窗靠拖边框调整大小（不再有 ⤢ 预设档位按钮）：
+  // 断言「可调整大小 + 有上下限」，并用 set_floating_size 模拟拖动验证布局重排。
+  const metrics = await inv('floating_metrics');
+  check('⑤ 迷你窗可拖动调整大小且有限制', metrics?.resizable === true && metrics.minWidth === 300 && metrics.maxWidth === 560, JSON.stringify(metrics));
   const before = await feval(`JSON.stringify({w: window.innerWidth, h: window.innerHeight})`);
-  await feval(`document.querySelector('#btn-float-size').click()`);
-  await sleep(1400);
+  await inv('set_floating_size', { width: 480, height: 340 });
+  await sleep(1200);
   const after = await feval(`JSON.stringify({w: window.innerWidth, h: window.innerHeight})`);
-  check('⑤ 迷你窗尺寸真的变了', before !== after, `${before} -> ${after}`);
+  check('⑤ 迷你窗尺寸真的变了（拖动等价）', before !== after, `${before} -> ${after}`);
+  await inv('set_floating_size', { width: 320, height: 196 });
+  await sleep(800);
   fws.close();
 } else {
   console.log('SKIP  ⑤⑥ 迷你窗：没有 floating target');

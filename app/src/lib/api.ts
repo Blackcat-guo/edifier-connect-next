@@ -46,6 +46,33 @@ export const getMediaInfo = () => invoke<import("./types").MediaInfo>("get_media
 export const listMediaSessions = () =>
   invoke<import("./types").MediaSessionInfo[]>("list_media_sessions");
 
+/** 跳到指定播放位置（毫秒）。走 SMTC 的 TryChangePlaybackPositionAsync。 */
+export const mediaSeek = (positionMs: number) =>
+  invoke<void>("media_seek", { positionMs: Math.round(positionMs) });
+
+/** 读系统音量（默认渲染端点）。 */
+export const getVolume = () => invoke<import("./types").VolumeInfo>("get_volume");
+
+/** 设置系统音量（0.0 – 1.0）。 */
+export const setVolume = (level: number) =>
+  invoke<import("./types").VolumeInfo>("set_volume", { level });
+
+/** 系统静音开关。 */
+export const setVolumeMuted = (muted: boolean) =>
+  invoke<import("./types").VolumeInfo>("set_volume_muted", { muted });
+
+/** 迷你窗窗口度量：当前尺寸、上下限、是否可调整大小。 */
+export const floatingMetrics = () =>
+  invoke<{
+    width: number;
+    height: number;
+    minWidth: number;
+    minHeight: number;
+    maxWidth: number;
+    maxHeight: number;
+    resizable: boolean;
+  }>("floating_metrics");
+
 /** 当前这首歌的歌词（本地 .lrc，按标题找）。没配目录或没找到都返回空歌词。 */
 export const getLyrics = () => invoke<import("./types").Lyrics>("get_lyrics");
 

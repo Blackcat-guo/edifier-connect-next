@@ -641,3 +641,174 @@ body {
 ::-webkit-scrollbar-corner {
   background: transparent;
 }
+
+/* ── 进度条 / 音量滑块（原生 range，统一成主题色细条）──────────────────────── */
+.vol-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 18px;
+  background: transparent;
+  cursor: pointer;
+  accent-color: var(--accent);
+  margin: 0;
+}
+.vol-slider::-webkit-slider-runnable-track {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--range-track);
+}
+.vol-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  margin-top: -6px;
+  border-radius: 50%;
+  background: var(--accent);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--accent) 28%, transparent);
+}
+.vol-slider:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+
+/* ── 律动条：音乐模式下随播放跳动的柱子 ─────────────────────────────────── */
+.music-viz {
+  gap: 3px;
+  height: 100%;
+  opacity: 0.22;
+  overflow: hidden;
+  align-items: flex-end;
+  padding: 0 6px;
+}
+.viz-bar {
+  display: block;
+  width: 4px;
+  border-radius: 3px 3px 0 0;
+  background: linear-gradient(to top, var(--accent), transparent);
+  transform-origin: bottom center;
+  animation-name: viz-bounce;
+  animation-timing-function: ease-in-out;
+  animation-iteration-count: infinite;
+  animation-play-state: paused;
+}
+.music-root[data-mode="music"] .viz-bar {
+  animation-play-state: running;
+}
+@keyframes viz-bounce {
+  0%,
+  100% {
+    transform: scaleY(0.18);
+  }
+  35% {
+    transform: scaleY(0.95);
+  }
+  55% {
+    transform: scaleY(0.55);
+  }
+  75% {
+    transform: scaleY(0.85);
+  }
+}
+
+/* ── 赛博朋克电量（主窗英雄卡）──────────────────────────────────────────── */
+.cyber-batt {
+  position: relative;
+  width: 136px;
+  height: 136px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  filter: drop-shadow(0 0 10px color-mix(in srgb, var(--accent) 55%, transparent));
+}
+.cyber-batt__ring {
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: conic-gradient(
+    from -90deg,
+    var(--accent) 0 var(--pct, 0%),
+    color-mix(in srgb, var(--accent) 18%, transparent) var(--pct, 0%) 100%
+  );
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 7px), #000 calc(100% - 6px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - 7px), #000 calc(100% - 6px));
+}
+.cyber-batt__ticks {
+  position: absolute;
+  inset: -9px;
+  border-radius: 50%;
+  background: repeating-conic-gradient(
+    from -90deg,
+    color-mix(in srgb, var(--accent) 70%, transparent) 0 1.2deg,
+    transparent 1.2deg 9deg
+  );
+  -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2px));
+  mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2px));
+  opacity: 0.55;
+  pointer-events: none;
+}
+.cyber-batt__core {
+  position: relative;
+  width: calc(100% - 26px);
+  height: calc(100% - 26px);
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  background:
+    radial-gradient(circle at 50% 38%, color-mix(in srgb, var(--accent) 22%, transparent), transparent 62%),
+    linear-gradient(160deg, #0a1020 0%, #060a14 100%);
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  box-shadow: inset 0 0 22px color-mix(in srgb, var(--accent) 26%, transparent);
+  overflow: hidden;
+}
+.cyber-batt__core::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 50%;
+  background: repeating-linear-gradient(
+    to bottom,
+    rgba(255, 255, 255, 0.05) 0 1px,
+    transparent 1px 3px
+  );
+  mix-blend-mode: screen;
+  pointer-events: none;
+  animation: cyber-scan 3.2s linear infinite;
+}
+.cyber-batt__num {
+  font-variant-numeric: tabular-nums;
+  font-weight: 800;
+  letter-spacing: -0.03em;
+  color: #eaf6ff;
+  text-shadow: 0 0 8px var(--accent), 0 0 22px color-mix(in srgb, var(--accent) 70%, transparent);
+  line-height: 1;
+}
+.cyber-batt__label {
+  margin-top: 3px;
+  font-size: 10px;
+  letter-spacing: 0.22em;
+  text-transform: uppercase;
+  color: color-mix(in srgb, var(--accent) 80%, white);
+  text-shadow: 0 0 6px color-mix(in srgb, var(--accent) 70%, transparent);
+}
+.cyber-batt__sparks {
+  position: absolute;
+  inset: -4px;
+  border-radius: 50%;
+  pointer-events: none;
+  border: 1px dashed color-mix(in srgb, var(--accent) 35%, transparent);
+  animation: cyber-spin 14s linear infinite;
+}
+@keyframes cyber-scan {
+  0% {
+    transform: translateY(-100%);
+  }
+  100% {
+    transform: translateY(100%);
+  }
+}
+@keyframes cyber-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}

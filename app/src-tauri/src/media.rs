@@ -69,6 +69,23 @@ impl MediaAction {
     }
 }
 
+/// 跳到指定播放位置（毫秒）。
+///
+/// 走 SMTC 的 `TryChangePlaybackPositionAsync`：支持 seek 的播放器会真的跳过去，
+/// 不支持的返回 false —— 如实报错，不假装成功（进度条要回弹到原位）。
+pub async fn seek(position_ms: u64, preferred: &str) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        let preferred = preferred.to_string();
+        return worker::run(move || async move { win::seek(position_ms, &preferred).await }).await;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (position_ms, preferred);
+        Err("当前平台不支持跳转播放位置（仅 Windows 提供 SMTC）".into())
+    }
+}
+
 /// 一个 SMTC 媒体会话（用于「识别当前正在用的播放器」与播放器预设选择）。
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,7 +108,7 @@ pub struct MediaSessionInfo {
 /// 不查注册表、不猜：只按 AUMID 前缀匹配一份常见播放器的内置表，认不出就原样返回
 /// AUMID（截断显示），**不编一个名字**。这份表同时用于设置页的「播放器预设」。
 pub fn player_label(aumid: &str) -> String {
-    const KNOWN: [(&str, &str); 23] = [
+    const KNOWN: [(&str, &str); 26] = [
         ("spotify", "Spotify"),
         ("qqmusic", "QQ音乐"),
         ("cloudmusic", "网易云音乐"),
@@ -112,6 +129,12 @@ pub fn player_label(aumid: &str) -> String {
         ("strawberry", "Strawberry"),
         ("lxmusic", "洛雪音乐"),
         ("yesplaymusic", "YesPlayMusic"),
+        // 本机真实在用的两个（2026-12-21 实测）：
+        // Folia 是 MSIX 打包应用，SMTC 报的是包身份 `top.izuna.foliamajor`；
+        // 波点音乐是 Win32 程序 `D:\Software\bodian\bodian_pc.exe`（公司 cn.wenyu.bodian）。
+        ("izuna", "Folia"),
+        ("folia", "Folia"),
+        ("bodian", "波点音乐"),
         // 浏览器里放歌也会走 SMTC；标出来，免得用户看到一串 AUMID 不知道是谁。
         ("chrome", "Chrome 网页媒体"),
         ("msedge", "Edge 网页媒体"),
@@ -492,6 +515,25 @@ mod win {
             .unwrap_or(0)
     }
 
+    pub async fn seek(position_ms: u64, preferred: &str) -> Result<(), String> {
+        let Some(session) = pick_session(preferred).await? else {
+            return Err("没有正在播放的媒体会话".into());
+        };
+        // SMTC 的位置单位是 100 ns。
+        let ticks = (position_ms as i64).saturating_mul(10_000);
+        let ok = wait_op(
+            session
+                .TryChangePlaybackPositionAsync(ticks)
+                .map_err(|e| format!("跳转失败：{e}"))?,
+        )
+        .await?;
+        if ok {
+            Ok(())
+        } else {
+            Err("播放器拒绝了「跳转到该位置」".into())
+        }
+    }
+
     pub async fn control(action: MediaAction, preferred: &str) -> Result<(), String> {
         let Some(session) = pick_session(preferred).await? else {
             return Err("没有正在播放的媒体会话".into());
@@ -554,6 +596,10 @@ mod tests {
         assert_eq!(player_label("KwMusic.exe"), "酷我音乐");
         assert_eq!(player_label("AppleInc.AppleMusic"), "Apple Music");
         assert_eq!(player_label("foobar2000.exe"), "foobar2000");
+        // 本机真实在用的两个播放器（2026-12-21 实测的 SMTC 值）：
+        assert_eq!(player_label("top.izuna.foliamajor"), "Folia", "Folia 是 MSIX 包身份 AUMID");
+        assert_eq!(player_label("D:\\Software\\bodian\\bodian_pc.exe"), "波点音乐");
+        assert_eq!(player_label("bodian_pc.exe"), "波点音乐");
         assert_eq!(player_label("unknownplayer.exe"), "unknownplayer.exe");
         let long = "a".repeat(60);
         assert!(player_label(&long).ends_with('…'), "认不出的长 AUMID 要截断");

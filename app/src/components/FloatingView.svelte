@@ -2,10 +2,10 @@
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import type { StateDto } from "../lib/types";
 
-  // 迷你窗有两种界面（第 8 轮，用户 2026-12-21）：
-  // - device：耳机状态（电量环 + 型号/模式/音效 + 档位）。没有音乐播放时用这个。
-  // - music：音乐模式。检测到音乐正在播放时自动切入：右上角只有一个很小的圆环电量，
-  //   中间是歌词（可上下翻页），底部是上一首/播放暂停/下一首。
+  // 迷你窗有两种界面，可随时互切（顶部按钮 / Esc）：
+  // - device：耳机状态（电量环 + 型号/模式/音效 + 档位）。
+  // - music：音乐模式。播放时自动进入：右上角只有一个很小的圆环电量，
+  //   中间是歌词（可上下翻页），底部是进度条、切歌、音量与律动条。
   let {
     snap,
     busy,
@@ -15,6 +15,11 @@
     lyricIndex,
     playbackPos,
     musicModeAuto,
+    visualEffects,
+    volume,
+    onseek,
+    onvolume,
+    onmute,
     background,
     backgroundDim,
     floatingWidth,
@@ -39,6 +44,16 @@
     playbackPos: number | null;
     /// 检测到播放时是否自动切到音乐模式（设置项）。
     musicModeAuto: boolean;
+    /// 是否显示随音乐跳动的律动条（设置项）。
+    visualEffects: boolean;
+    /// 系统音量（默认渲染端点）；null = 还没读到。
+    volume: import("../lib/types").VolumeInfo | null;
+    /// 跳转播放位置（毫秒）。
+    onseek: (positionMs: number) => void;
+    /// 设系统音量（0.0 – 1.0）。
+    onvolume: (level: number) => void;
+    /// 静音开关。
+    onmute: () => void;
     /// 背景图 data URL；null = 保持透明（默认）。
     background: string | null;
     /// 背景图之上的暗化强度（%）。
@@ -49,33 +64,20 @@
     onseteq: (level: number) => void;
     onmediacontrol: (action: "toggle" | "play" | "pause" | "next" | "previous") => void;
     onwindowmode: (mode: "main" | "floating") => void;
-    onfloatsize: (width: number, height: number) => void;
+    /// 保留以兼容父组件传参；现在尺寸由用户拖边框调整，不再用预设档位。
+    onfloatsize?: (width: number, height: number) => void;
   } = $props();
 
   const pct = (v: number | null) => (v === null ? "--" : `${v}%`);
   const isAndroid = /Android/i.test(navigator.userAgent);
   const clamp = (v: number, lo: number, hi: number) => Math.max(lo, Math.min(hi, v));
-
-  // 三档预设尺寸：紧凑 / 标准 / 宽松。
-  // 只提供几档而不是自由拖拽，是因为悬浮窗没有边框，拖拽边角在透明窗口上很难命中。
-  const SIZES = [
-    { key: "s", label: "紧凑", w: 300, h: 168 },
-    { key: "m", label: "标准", w: 320, h: 184 },
-    { key: "l", label: "宽松", w: 380, h: 236 },
-  ] as const;
-  const sizeIndex = $derived(
-    Math.max(
-      0,
-      SIZES.findIndex((s) => s.w === floatingWidth && s.h === floatingHeight),
-    ),
-  );
-  const nextSize = () => {
-    const n = SIZES[(sizeIndex + 1) % SIZES.length];
-    onfloatsize(n.w, n.h);
+  const fmtTime = (ms: number | null) => {
+    if (ms === null || ms === undefined || !Number.isFinite(ms)) return "--:--";
+    const total = Math.max(0, Math.round(ms / 1000));
+    return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, "0")}`;
   };
 
-  // 真实可视尺寸：窗口 set_size 之后立刻由 resize 事件反映，布局下一帧就按新尺寸重排。
-  // 不读 settings 里的目标值——它要等 set_floating_size 的 Promise 回来才变，会慢一拍。
+  // 真实可视尺寸：用户拖动边框时由 resize 事件反映，布局下一帧就按新尺寸重排。
   let vw = $state(typeof window !== "undefined" ? window.innerWidth : 320);
   let vh = $state(typeof window !== "undefined" ? window.innerHeight : 184);
   $effect(() => {
@@ -88,46 +90,61 @@
     return () => window.removeEventListener("resize", onResize);
   });
 
-  // 三档密度完全由实测高度决定（168 / 184 / 236）：字号、环径、间距、按钮尺寸一起变。
-  const tier = $derived(vh >= 220 ? "l" : vh >= 175 ? "m" : "s");
+  // 三档密度按实测高度分（用户 2026-12-21：窗可拖动到 300×188 – 560×420）。
+  // 按钮比上一版明显加大（min 命中面积 24px 起），方便点击。
+  const tier = $derived(vh >= 260 ? "l" : vh >= 205 ? "m" : "s");
   const D = $derived(
     tier === "l"
-      ? { ring: 68, ringText: 16, model: 14, status: 11, pill: 12, padX: 16, padTop: 10, padBottom: 12, gap: 8, pillGap: 6, btn: 22, btnFont: 12, media: 11, foot: 11, pillPad: "4px 10px" }
+      ? { ring: 72, ringText: 17, model: 15, status: 12, pill: 13, padX: 18, padTop: 12, padBottom: 14, gap: 9, pillGap: 7, btn: 32, btnFont: 14, media: 13, foot: 12, pillPad: "6px 14px" }
       : tier === "m"
-        ? { ring: 50, ringText: 13, model: 12, status: 10, pill: 11, padX: 12, padTop: 6, padBottom: 8, gap: 6, pillGap: 4, btn: 18, btnFont: 10, media: 10, foot: 10, pillPad: "2px 8px" }
-        : { ring: 38, ringText: 11, model: 11, status: 10, pill: 10, padX: 10, padTop: 4, padBottom: 6, gap: 4, pillGap: 3, btn: 16, btnFont: 9, media: 10, foot: 10, pillPad: "1px 6px" },
+        ? { ring: 56, ringText: 14, model: 13, status: 11, pill: 12, padX: 14, padTop: 8, padBottom: 10, gap: 7, pillGap: 6, btn: 28, btnFont: 13, media: 12, foot: 11, pillPad: "5px 12px" }
+        : { ring: 44, ringText: 12, model: 12, status: 10, pill: 11, padX: 12, padTop: 6, padBottom: 8, gap: 5, pillGap: 4, btn: 24, btnFont: 12, media: 11, foot: 10, pillPad: "4px 10px" },
   );
   const pillStyle = $derived(`padding: ${D.pillPad}; font-size: ${D.pill}px;`);
 
-  // 音乐模式的密度：歌词是主角，字号随窗高走，但不跟着"档位"放大到撑破 168 的小窗。
+  // 音乐模式密度：歌词最大，其余紧凑但不小于可点的尺寸。
   const M = $derived(
     tier === "l"
-      ? { lyric: 17, side: 12.5, trans: 11, padX: 16, padTop: 8, padBottom: 10, ring: 30, ringFont: 9.5, ctl: 22, ctlFont: 13, meta: 12, gap: 4 }
+      ? { lyric: 20, side: 14, trans: 12.5, padX: 18, padTop: 12, padBottom: 12, ring: 40, ringFont: 12, ctl: 34, ctlFont: 18, meta: 13, gap: 6 }
       : tier === "m"
-        ? { lyric: 15, side: 11, trans: 10, padX: 12, padTop: 6, padBottom: 8, ring: 26, ringFont: 8.5, ctl: 20, ctlFont: 12, meta: 11, gap: 3 }
-        : { lyric: 14, side: 10.5, trans: 9.5, padX: 10, padTop: 4, padBottom: 6, ring: 22, ringFont: 8, ctl: 18, ctlFont: 11, meta: 10, gap: 2 },
+        ? { lyric: 17, side: 12.5, trans: 11.5, padX: 14, padTop: 8, padBottom: 10, ring: 34, ringFont: 11, ctl: 30, ctlFont: 16, meta: 12, gap: 4 }
+        : { lyric: 15, side: 11.5, trans: 10.5, padX: 12, padTop: 6, padBottom: 8, ring: 30, ringFont: 10, ctl: 26, ctlFont: 14, meta: 11, gap: 3 },
   );
 
-  // ── 音乐模式 ────────────────────────────────────────────────────────────────
-  // 判定：SMTC 有活动会话且正在播放。暂停后回设备界面（用户随时可以切回来）。
+  // ── 两个界面：自动 + 手动 ──────────────────────────────────────────────────
   const playing = $derived(!!(media?.available && media.playing));
-  // 用户手动按了「回到设备」：在本次播放结束/暂停前，不再自动切回音乐模式。
-  let manualDevice = $state(false);
-  const musicMode = $derived(musicModeAuto && playing && !manualDevice);
-  // 悬停才显示窗口按钮（右上角平时只有电量小圆环）。
-  let hovered = $state(false);
+  // 手动选择：null = 跟随自动（播放中→音乐，否则设备）。
+  let manualView = $state<"device" | "music" | null>(null);
+  const autoView = $derived(musicModeAuto && playing ? "music" : "device");
+  const view = $derived(manualView ?? autoView);
+  const musicMode = $derived(view === "music" && !!media?.available);
+  // 播放状态一变就回到自动（例如暂停后手动回的设备界面，恢复播放时再次自动进入音乐）。
+  // 初值在 $effect 里补：直接 `$state(playing)` 会被 Svelte 警告「只捕获初始值」。
+  let lastPlaying = $state(false);
   $effect(() => {
-    if (!playing) manualDevice = false;
+    if (playing !== lastPlaying) {
+      lastPlaying = playing;
+      manualView = null;
+    }
   });
+  let hovered = $state(false);
+  const toggleView = () => (manualView = view === "music" ? "device" : "music");
+  const toDevice = () => (manualView = "device");
 
-  // 歌词翻页：像翻书一样把焦点从当前行往上/往下挪。`pinned` 存「用户手动翻到的那一行」，
-  // null = 跟随播放（自动回到当前行）。翻页后停手 8 秒自动回到跟随状态。
+  // ── 歌词翻页 ────────────────────────────────────────────────────────────────
+  // `pinned` 存「用户手动翻到的那一行」，null = 跟随播放。翻页后停手 8 秒自动回跟随。
   let pinned = $state<number | null>(null);
   let idleTimer: ReturnType<typeof setTimeout> | undefined;
   function clearPin() {
     pinned = null;
     if (idleTimer) clearTimeout(idleTimer);
   }
+  const hasLines = $derived(lyrics.lines.length > 0);
+  // 当前行下标：有时间轴时用播放位置算出来的；纯文本歌词没有"当前行"，从第一行起。
+  const baseIndex = $derived(lyrics.synced ? Math.max(0, lyricIndex) : 0);
+  const focusIndex = $derived(
+    hasLines ? clamp(pinned ?? baseIndex, 0, lyrics.lines.length - 1) : 0,
+  );
   function bumpPage(delta: number) {
     if (!hasLines) return;
     const cur = pinned ?? baseIndex;
@@ -142,20 +159,19 @@
       pinned = null;
     }, 8000);
   }
-  // 换歌就把翻页状态清掉。
+  // 换歌就把翻页状态清掉，并且回到自动视图——用户手动切到设备页只是「这一首想看看耳机」，
+  // 换到下一首时按新歌重新判断（否则会一直卡在设备页，看起来像「音乐模式坏了」）。
   const trackKey = $derived(`${media?.title ?? ""}|${media?.artist ?? ""}|${media?.sourceApp ?? ""}`);
+  let lastTrack = $state("");
   $effect(() => {
-    void trackKey;
-    clearPin();
+    const key = trackKey;
+    if (key !== lastTrack) {
+      const hadTrack = lastTrack !== "";
+      lastTrack = key;
+      clearPin();
+      if (hadTrack) manualView = null;
+    }
   });
-
-  const hasLines = $derived(lyrics.lines.length > 0);
-  // 当前行下标：有时间轴时用播放位置算出来的；纯文本歌词没有"当前行"，从第一行起。
-  const baseIndex = $derived(lyrics.synced ? Math.max(0, lyricIndex) : 0);
-  const focusIndex = $derived(
-    hasLines ? clamp(pinned ?? baseIndex, 0, lyrics.lines.length - 1) : 0,
-  );
-  // 中间三行：上 / 当前(焦点) / 下。
   const shownLines = $derived.by(() => {
     if (!hasLines) return [] as Array<{ idx: number; text: string; role: "prev" | "cur" | "next" }>;
     const out: Array<{ idx: number; text: string; role: "prev" | "cur" | "next" }> = [];
@@ -165,17 +181,26 @@
     if (focusIndex < n - 1) out.push({ idx: focusIndex + 1, text: lyrics.lines[focusIndex + 1].text, role: "next" });
     return out;
   });
-  // 焦点那行是不是"跟随播放中的当前句"（用于高亮）。
   const focusIsLive = $derived(pinned === null && lyrics.synced && lyricIndex >= 0);
 
-  const progress = $derived.by(() => {
-    if (!media?.durationMs || playbackPos === null) return null;
-    return clamp(playbackPos / media.durationMs, 0, 1);
-  });
+  // ── 进度条拖动 ──────────────────────────────────────────────────────────────
+  let dragPos = $state<number | null>(null);
+  const duration = $derived(media?.durationMs ?? 0);
+  const shownPos = $derived(dragPos ?? playbackPos ?? 0);
+  const canSeek = $derived(!!duration && !isAndroid);
+  function commitSeek(e: Event) {
+    const v = Number((e.currentTarget as HTMLInputElement).value);
+    dragPos = null;
+    if (Number.isFinite(v)) onseek(v);
+  }
+
+  // ── 律动条（随音乐跳动）─────────────────────────────────────────────────────
+  // 12 根柱子，高度基线各不相同，CSS 动画让它们错峰起伏；暂停/停止时播放状态为 false，
+  // 动画停住（界面此时也回设备模式）。这是视觉律动，不是真实频谱分析。
+  const VIZ = [38, 62, 46, 80, 54, 92, 58, 74, 44, 86, 50, 66, 36, 70, 48, 82];
 
   function onWheel(e: WheelEvent) {
     if (!hasLines) return;
-    // 往上滚 = 看前面的句子（offset 减），往下滚 = 看后面的句子。
     bumpPage(e.deltaY < 0 ? -1 : 1);
   }
   function onKey(e: KeyboardEvent) {
@@ -187,7 +212,7 @@
       e.preventDefault();
       bumpPage(1);
     } else if (e.key === "Escape") {
-      manualDevice = true;
+      toDevice();
     }
   }
 
@@ -195,7 +220,6 @@
     try {
       await getCurrentWindow().hide();
     } catch {
-      // 隐藏失败时至少把主窗还回来，别让用户对着空桌面。
       onwindowmode("main");
     }
   };
@@ -219,7 +243,6 @@
   onmouseenter={() => (hovered = true)}
   onmouseleave={() => (hovered = false)}
 >
-  <!-- 背景图之上的暗化层：保证文字在任意照片上都读得清。没有背景图时不渲染。 -->
   {#if background}
     <div
       class="pointer-events-none absolute inset-0 rounded-[inherit]"
@@ -229,45 +252,30 @@
   {/if}
 
   {#if musicMode}
-    <!-- ───────────── 音乐模式（检测到播放时自动进入） ───────────── -->
+    <!-- ───────────── 音乐模式（播放时自动进入，也可手动切换） ───────────── -->
     <div class="relative z-10 flex h-full flex-col">
-      <!-- 顶栏：左侧窗口按钮平时隐藏（悬停才出现），右侧只有一个小圆环电量 -->
-      <div class="flex shrink-0 items-center justify-between">
-        <div
-          class="flex items-center transition-opacity duration-150"
-          style="gap:4px; opacity:{hovered ? 1 : 0}"
-          data-tauri-drag-region
-        >
+      <!-- 律动条：最底层，低透明度，不挡点击 -->
+      {#if visualEffects}
+        <div id="music-viz" class="music-viz pointer-events-none absolute inset-x-0 bottom-0 flex items-end justify-center" aria-hidden="true">
+          {#each VIZ as h, i (i)}
+            <span
+              class="viz-bar"
+              style="height:{h}px; animation-delay:-{(i * 0.137).toFixed(3)}s; animation-duration:{(0.62 + (i % 5) * 0.11).toFixed(2)}s"
+            ></span>
+          {/each}
+        </div>
+      {/if}
+
+      <!-- 顶栏：左侧「设备」切换按钮（常显），右侧只有一个小圆环电量 -->
+      <div class="relative flex shrink-0 items-center justify-between">
+        <div class="flex items-center" style="gap:4px" data-tauri-drag-region>
           <button
             id="btn-music-to-device"
-            class="winbtn"
-            style="height:{M.ctl}px; min-width:{M.ctl}px; padding:0 4px; font-size:{M.ctlFont - 1}px"
-            title="回到耳机控制界面（Esc）"
-            aria-label="回到耳机控制界面"
-            onclick={() => (manualDevice = true)}>设备</button
-          >
-          <button
-            id="btn-float-size"
-            class="winbtn"
-            style="height:{M.ctl}px; width:{M.ctl}px; font-size:{M.ctlFont - 1}px"
-            title={`切换迷你窗大小（当前：${SIZES[sizeIndex].label}）`}
-            aria-label="切换迷你窗大小"
-            onclick={nextSize}>⤢</button
-          >
-          <button
-            id="btn-to-main"
-            class="winbtn"
-            style="height:{M.ctl}px; width:{M.ctl}px; font-size:{M.ctlFont - 1}px"
-            title="回到主窗口"
-            aria-label="回到主窗口"
-            onclick={toMain}>▢</button
-          >
-          <button
-            class="winbtn winbtn-close"
-            style="height:{M.ctl}px; width:{M.ctl}px; font-size:{M.ctlFont - 1}px"
-            title="关闭迷你窗口"
-            aria-label="关闭迷你窗口"
-            onclick={close}>✕</button
+            class="pill"
+            style="padding:2px 8px; font-size:{M.trans}px"
+            title="切回耳机控制界面（Esc）"
+            aria-label="切回耳机控制界面"
+            onclick={toDevice}>← 设备</button
           >
         </div>
         <!-- 右上角：只有一个很小的圆环电量 -->
@@ -309,12 +317,11 @@
         {#if hasLines}
           {#each shownLines as line (line.idx)}
             {#if line.role === "cur"}
-              <!-- 焦点行：给 #float-lyric，兼容设备模式下"当前歌词行"的语义 -->
               <div
                 id="float-lyric"
                 class="music-line music-line-cur w-full truncate text-center font-semibold tracking-[-0.01em]"
                 class:text-[var(--accent)]={focusIsLive}
-                style="font-size:{M.lyric}px; line-height:1.25; padding:0 18px"
+                style="font-size:{M.lyric}px; line-height:1.25; padding:0 22px"
                 title={line.text}
               >
                 {line.text}
@@ -322,7 +329,7 @@
             {:else}
               <div
                 class="music-line w-full truncate text-center text-[var(--text-dim)]"
-                style="font-size:{M.side}px; line-height:1.2; opacity:{line.role === "prev" ? 0.75 : 0.9}; padding:0 18px"
+                style="font-size:{M.side}px; line-height:1.2; opacity:{line.role === "prev" ? 0.75 : 0.9}; padding:0 22px"
                 title={line.text}
               >
                 {line.text}
@@ -330,12 +337,12 @@
             {/if}
           {/each}
 
-          <!-- 上下翻页：右侧一列小按钮（▲ 上一句 / ▼ 下一句） -->
-          <div class="absolute right-0 top-1/2 flex -translate-y-1/2 flex-col" style="gap:2px">
+          <!-- 上下翻页：右侧一列按钮（▲ 上一句 / ▼ 下一句） -->
+          <div class="absolute right-0 top-1/2 flex -translate-y-1/2 flex-col" style="gap:3px">
             <button
               id="btn-lyric-prev"
               class="pill"
-              style="padding:0 4px; font-size:{Math.max(8, M.trans - 1)}px"
+              style="padding:2px 6px; font-size:{Math.max(10, M.trans - 0.5)}px"
               title="上一句（↑ / 滚轮上）"
               aria-label="上一句歌词"
               disabled={focusIndex <= 0}
@@ -344,7 +351,7 @@
             <button
               id="btn-lyric-next"
               class="pill"
-              style="padding:0 4px; font-size:{Math.max(8, M.trans - 1)}px"
+              style="padding:2px 6px; font-size:{Math.max(10, M.trans - 0.5)}px"
               title="下一句（↓ / 滚轮下）"
               aria-label="下一句歌词"
               disabled={focusIndex >= lyrics.lines.length - 1}
@@ -352,7 +359,7 @@
             >
           </div>
         {:else}
-          <!-- 没有歌词（没配目录 / 没找到文件 / 纯文本以外的空文件）：显示歌名歌手，不假装有词 -->
+          <!-- 没有歌词：显示歌名歌手，不假装有词 -->
           <div id="music-no-lyric" class="w-full text-center">
             <div
               class="truncate font-semibold tracking-[-0.01em]"
@@ -368,93 +375,134 @@
             >
               {media?.artist ?? (media?.sourceApp ?? "")}
             </div>
+            <div class="mt-0.5 text-[var(--text-dim)]" style="font-size:{M.trans}px; opacity:0.8">
+              未找到歌词{lyrics.source === "none" || !lyrics.source ? "" : ""}
+            </div>
           </div>
         {/if}
       </div>
 
       <!-- 翻页提示：只有离开"当前行"时才出现 -->
       {#if hasLines && pinned !== null}
-        <div class="flex shrink-0 items-center justify-center" style="margin:{M.gap}px 0 2px">
+        <div class="relative flex shrink-0 items-center justify-center" style="margin:{M.gap}px 0 2px">
           <button
             id="btn-lyric-back"
             class="pill text-[var(--accent)]"
-            style="padding:1px 8px; font-size:{M.trans}px"
+            style="padding:2px 10px; font-size:{M.trans}px"
             title="回到正在播放的这一句"
-            onclick={clearPin}
+            onclick={() => clearPin()}
           >
             回到当前 · {focusIndex + 1}/{lyrics.lines.length}
           </button>
         </div>
       {/if}
 
-      <!-- 底部：上一首 / 播放暂停 / 下一首 + 歌名歌手 + 细进度条 -->
-      <div class="shrink-0" style="margin-top:{M.gap + 1}px">
-        <div class="flex items-center" style="gap:{Math.max(3, M.gap + 2)}px">
-          <button
-            id="btn-float-media-prev"
-            class="pill"
-            style="padding:0 6px; font-size:{M.ctlFont}px"
-            title="上一首"
-            aria-label="上一首"
-            disabled={!media?.available || !media.canPrev}
-            onclick={() => onmediacontrol("previous")}>⏮</button
-          >
-          <button
-            id="btn-float-media-toggle"
-            class="pill"
-            style="padding:0 6px; font-size:{M.ctlFont}px"
-            title={media?.playing ? "暂停" : "播放"}
-            aria-label={media?.playing ? "暂停" : "播放"}
-            disabled={!media?.available || (!media.canPlay && !media.canPause)}
-            onclick={() => onmediacontrol("toggle")}>{media?.playing ? "⏸" : "▶"}</button
-          >
-          <button
-            id="btn-float-media-next"
-            class="pill"
-            style="padding:0 6px; font-size:{M.ctlFont}px"
-            title="下一首"
-            aria-label="下一首"
-            disabled={!media?.available || !media.canNext}
-            onclick={() => onmediacontrol("next")}>⏭</button
-          >
-          <span
-            id="music-track"
-            class="min-w-0 flex-1 truncate text-[var(--text-dim)]"
-            style="font-size:{M.meta}px"
-            title={media ? `${media.title ?? ""}${media.artist ? " · " + media.artist : ""}` : ""}
-          >
-            {media?.title ?? "未知标题"}{media?.artist ? ` · ${media.artist}` : ""}
-          </span>
-        </div>
-        <!-- 细进度条：有位置信息才显示，不占位 -->
-        {#if progress !== null}
-          <div class="mt-1 h-[3px] w-full overflow-hidden rounded-full bg-[var(--range-track)]" aria-hidden="true">
-            <div
-              id="music-progress"
-              class="h-full rounded-full bg-[var(--accent)]"
-              style="width:{Math.round(progress * 100)}%"
-            ></div>
-          </div>
-        {/if}
+      <!-- 进度条（可拖动跳转）+ 时间 -->
+      <div class="relative flex shrink-0 items-center" style="gap:6px; margin-top:{M.gap + 1}px">
+        <span id="music-time-cur" class="num" style="font-size:{M.trans}px; opacity:0.85">{fmtTime(shownPos)}</span>
+        <input
+          id="music-progress"
+          type="range"
+          class="vol-slider flex-1"
+          min="0"
+          max={duration || 0}
+          step="1000"
+          value={Math.round(shownPos)}
+          disabled={!canSeek}
+          aria-label="播放进度"
+          oninput={(e) => (dragPos = Number(e.currentTarget.value))}
+          onchange={commitSeek}
+        />
+        <span id="music-time-total" class="num" style="font-size:{M.trans}px; opacity:0.85">{fmtTime(duration || null)}</span>
+      </div>
+
+      <!-- 切歌 / 播放暂停 / 下一首（按钮放大，好点） -->
+      <div class="relative flex shrink-0 items-center justify-center" style="gap:{Math.max(6, M.gap + 3)}px; margin-top:{M.gap}px">
+        <button
+          id="btn-float-media-prev"
+          class="pill"
+          style="padding:2px 10px; font-size:{M.ctlFont}px"
+          title="上一首"
+          aria-label="上一首"
+          disabled={!media?.available || !media.canPrev}
+          onclick={() => onmediacontrol("previous")}>⏮</button
+        >
+        <button
+          id="btn-float-media-toggle"
+          class="pill"
+          style="padding:2px 12px; font-size:{M.ctlFont}px"
+          title={media?.playing ? "暂停" : "播放"}
+          aria-label={media?.playing ? "暂停" : "播放"}
+          disabled={!media?.available || (!media.canPlay && !media.canPause)}
+          onclick={() => onmediacontrol("toggle")}>{media?.playing ? "⏸" : "▶"}</button
+        >
+        <button
+          id="btn-float-media-next"
+          class="pill"
+          style="padding:2px 10px; font-size:{M.ctlFont}px"
+          title="下一首"
+          aria-label="下一首"
+          disabled={!media?.available || !media.canNext}
+          onclick={() => onmediacontrol("next")}>⏭</button
+        >
+      </div>
+
+      <!-- 歌名歌手 -->
+      <div
+        id="music-track"
+        class="relative shrink-0 truncate text-center text-[var(--text-dim)]"
+        style="font-size:{M.meta}px; margin-top:{Math.max(2, M.gap - 1)}px"
+        title={media ? `${media.title ?? ""}${media.artist ? " · " + media.artist : ""}` : ""}
+      >
+        {media?.title ?? "未知标题"}{media?.artist ? ` · ${media.artist}` : ""}
+      </div>
+
+      <!-- 音量（系统输出音量）：按钮 + 滑块 -->
+      <div class="relative flex shrink-0 items-center" style="gap:6px; margin-top:{M.gap}px">
+        <button
+          id="btn-float-mute"
+          class="pill"
+          style="padding:1px 8px; font-size:{M.trans + 1}px"
+          title={volume?.muted ? "取消静音" : "静音"}
+          aria-label={volume?.muted ? "取消静音" : "静音"}
+          onclick={onmute}>{volume?.muted ? "🔇" : "🔊"}</button
+        >
+        <input
+          id="music-volume"
+          type="range"
+          class="vol-slider flex-1"
+          min="0"
+          max="100"
+          step="1"
+          value={Math.round((volume?.level ?? 0) * 100)}
+          disabled={!volume}
+          aria-label="系统音量"
+          onchange={(e) => onvolume(Number(e.currentTarget.value) / 100)}
+        />
+        <span id="music-volume-value" class="num" style="font-size:{M.trans}px; opacity:0.85">
+          {volume ? Math.round(volume.level * 100) : "--"}%
+        </span>
       </div>
     </div>
   {:else}
-    <!-- ───────────── 设备模式（原界面） ───────────── -->
+    <!-- ───────────── 设备模式 ───────────── -->
     <div class="drag-bar flex items-center justify-between gap-2" data-tauri-drag-region>
       <span
         class="glow-title font-semibold tracking-[-0.01em]"
         style="font-size:{D.model}px"
         data-tauri-drag-region>EDIFIER</span
       >
-      <span class="flex items-center" style="gap:{Math.max(2, D.pillGap - 1)}px">
-        <button
-          id="btn-float-size"
-          class="winbtn"
-          style="height:{D.btn}px; width:{D.btn}px; font-size:{D.btnFont}px"
-          title={`切换迷你窗大小（当前：${SIZES[sizeIndex].label}）`}
-          aria-label="切换迷你窗大小"
-          onclick={nextSize}>⤢</button
-        >
+      <span class="flex items-center" style="gap:{Math.max(3, D.pillGap - 1)}px">
+        {#if media?.available}
+          <button
+            id="btn-music-view"
+            class="winbtn"
+            style="height:{D.btn}px; min-width:{D.btn}px; padding:0 6px; font-size:{D.btnFont - 1}px"
+            title="切到音乐/歌词界面"
+            aria-label="切到音乐/歌词界面"
+            onclick={() => (manualView = "music")}>♪</button
+          >
+        {/if}
         <button
           id="btn-to-main"
           class="winbtn"
@@ -484,14 +532,14 @@
       >
         <div
           class="grid place-items-center rounded-full bg-[var(--bg-1)]"
-          style="width:{D.ring - (tier === 's' ? 8 : 10)}px; height:{D.ring - (tier === 's' ? 8 : 10)}px;"
+          style="width:{D.ring - 8}px; height:{D.ring - 8}px;"
         >
           <div class="text-center leading-none">
             <div class="num font-semibold tracking-[-0.02em]" style="font-size:{D.ringText}px">
               {snap.connected ? pct(snap.batteryPercent) : "--"}
             </div>
             {#if snap.charging}
-              <div class="mt-0.5 text-[var(--accent)]" style="font-size:{Math.max(8, D.status - 2)}px">充电</div>
+              <div class="mt-0.5 text-[var(--accent)]" style="font-size:{Math.max(9, D.status - 2)}px">充电</div>
             {/if}
           </div>
         </div>
@@ -512,9 +560,8 @@
       </div>
     </div>
 
-    <!-- 歌词单行（用户 2026-12-21 第 5 条）：显示当前这一句，随播放位置走。
-         没有歌词时不占位——迷你窗高度本来就紧。 -->
-    {#if lyric}
+    <!-- 设备模式里的单行歌词（暂停时音乐模式已退出，这里还能看到当前句） -->
+    {#if lyric && !musicMode}
       <div
         id="float-lyric"
         class="truncate text-center font-medium tracking-[-0.01em]"
@@ -525,12 +572,12 @@
       </div>
     {/if}
 
-    <!-- 系统媒体（Windows SMTC）：迷你窗口里直接放上一首/播放/下一首 -->
-    <div class="flex items-center" style="gap:{Math.max(2, D.pillGap - 1)}px" aria-label="媒体播放控制">
+    <!-- 系统媒体控制（按钮放大） -->
+    <div class="flex items-center" style="gap:{Math.max(3, D.pillGap)}px" aria-label="媒体播放控制">
       <button
         id="btn-float-media-prev"
         class="pill"
-        style="padding:0 5px; font-size:{D.media}px"
+        style="padding:2px 8px; font-size:{D.media + 1}px"
         title="上一首"
         aria-label="上一首"
         disabled={busy || !media?.available || !media.canPrev}
@@ -539,7 +586,7 @@
       <button
         id="btn-float-media-toggle"
         class="pill"
-        style="padding:0 5px; font-size:{D.media}px"
+        style="padding:2px 8px; font-size:{D.media + 1}px"
         title={media?.playing ? "暂停" : "播放"}
         aria-label={media?.playing ? "暂停" : "播放"}
         disabled={busy || !media?.available || (!media.canPlay && !media.canPause)}
@@ -548,7 +595,7 @@
       <button
         id="btn-float-media-next"
         class="pill"
-        style="padding:0 5px; font-size:{D.media}px"
+        style="padding:2px 8px; font-size:{D.media + 1}px"
         title="下一首"
         aria-label="下一首"
         disabled={busy || !media?.available || !media.canNext}

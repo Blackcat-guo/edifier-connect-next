@@ -114,7 +114,18 @@ export interface Lyrics {
   synced: boolean;
   /** LRC 头部 `[offset:]` 偏移（毫秒）。正值表示歌词整体晚出现。 */
   offsetMs: number;
+  /** 来源：`local` / `cache` / `online` / `none`。 */
+  source: string;
   lines: LyricLine[];
+}
+
+/** 系统音量（与 Rust `volume::VolumeInfo` 对齐）。 */
+export interface VolumeInfo {
+  /** 0.0 – 1.0。 */
+  level: number;
+  muted: boolean;
+  /** 默认播放端点名（改的就是它）。 */
+  device: string | null;
 }
 
 /** 一条「动作 → 快捷键」绑定（与 Rust `settings::ShortcutBinding` 对齐）。 */
@@ -182,6 +193,10 @@ export interface Settings {
   lyricOffsetMs: number;
   /** 检测到音乐正在播放时，迷你窗自动切到「音乐模式」。 */
   musicModeAuto: boolean;
+  /** 本地没有歌词时允许联网取词（只发送歌名与歌手）。 */
+  onlineLyrics: boolean;
+  /** 随音乐跳动的律动特效。 */
+  visualEffects: boolean;
 }
 
 /** 一台连过的耳机（与 Rust `settings::KnownDevice` 对齐）。 */

@@ -701,3 +701,50 @@ pnpm tauri android build --apk --debug --target aarch64
 - **Chrome 当 SMTC 测试源要加参数**：无头/后台窗口会被 Chrome 的 occlusion 节流导致音频 `readyState=0` 不播放。可用：`chrome.exe --user-data-dir=%TEMP%\chrome-smtc-test5 --no-first-run --no-default-browser-check --autoplay-policy=no-user-gesture-required --disable-features=CalculateNativeWinOcclusion --disable-background-timer-throttling --disable-renderer-backgrounding file:///.../play.html`，并用 `WScript.Shell.AppActivate(pid)` 把窗口提到前台。页面 `<title>` 就是 SMTC 标题，`<audio src="song.wav" autoplay loop>`（用 `C:\Windows\Media\Alarm01.wav` 更稳，自己合成的 wav 在某些时候 `readyState=0`）。
 - **音乐模式会让「设备模式」的旧 CDP 断言全部失效**（迷你窗里没有档位 pill 了）：跑 round14/15 之前先停掉播放源，或接受旧的迷你窗断言不适用。
 - `svelte-check` 的 `a11y_no_static_element_interactions`：根节点挂 `onmouseenter/onmouseleave` 要有 role，给 `.floating-root` 加了 `role="region" aria-label="迷你窗"`。
+
+## 20. 2026-12-21 第 9 轮：在线歌词 / 进度条 / 音量 / 律动 / 可拖拽迷你窗 / 贴边吸附 / 赛博电量
+
+用户原话（三轮追加）：「1.加上贴边吸附。2.按钮需要弄得相对悬浮窗大一点，太小的话不好点击。3.悬浮窗大小改成可以拉动大小，不要切换尺寸大小了，可以限制最小值，以及最大值。」「两个页面的切换也需要有啊」「再加点随音乐跳动的特效，以及音量调节，歌曲进度条，最主要要显示歌词啊，喂。没有歌词看个寂寞啊」「主页面电量显示换一个特效，这个太丑了。将电量显示改成赛博朋克风格」。另指出本机**装了真实播放器**（Folia、波点音乐），不是「没有音乐客户端」。
+
+### 20.1 做了什么
+
+| 项 | 做法 | 位置 |
+|---|---|---|
+| **在线歌词（最关键）** | 四级回退：本地目录 → 缓存 → 网易云（搜索+歌词）→ LRCLIB。命中落盘 `<配置>/lyrics/<歌手> - <歌名>.lrc`。只发送歌名与歌手；设置项 `onlineLyrics` 可关。全程 `curl.exe`（不引 TLS 依赖），`spawn_blocking` 不阻塞执行器。`Lyrics.source` 明确标注 `local/cache/online/none` | `lyrics_online.rs`（新增）、`commands.rs::get_lyrics` |
+| 播放器预设表 | `player_label` 扩到 26 条，**含本机实测的两个**：`top.izuna.foliamajor` → Folia（MSIX 包身份 AUMID）、`bodian` → 波点音乐（`D:\Software\bodian\bodian_pc.exe`，cn.wenyu.bodian） | `media.rs` |
+| 系统音量 | WASAPI 默认渲染端点的 `IAudioEndpointVolume`（SMTC 没有音量接口）。`get_volume/set_volume/set_volume_muted`，常驻线程只初始化一次 COM。界面标注「系统音量」不写「播放器音量」 | `volume.rs`（新增） |
+| 进度条拖动 | `media_seek` → `TryChangePlaybackPositionAsync`（单位 100 ns）。主窗与迷你窗都有可拖 range，失败回读真实位置 | `media.rs`、两处 View |
+| 律动特效 | 16 根柱子 `viz-bounce` 动画，错峰 delay/duration，`animation-play-state` 跟随 `data-mode=music`。**是视觉律动不是频谱分析**，注释写清 | `FloatingView.svelte`、`app.css` |
+| 迷你窗可拖拽 | `resizable:true` + `minWidth 300 / minHeight 188 / maxWidth 560 / maxHeight 420`；`floating.rs::apply_limits` 运行时再确认一次；`Resized` 事件把尺寸记进 settings（只写盘于真变化） | `tauri.conf.json`、`floating.rs`（新增） |
+| 贴边吸附 | `Moved` 事件里判「任一边距工作区边 < 12 逻辑像素」就贴过去；用**窗口所在显示器**的工作区（多屏正确）；吸附后坐标为 0 距离，不会自激 | `floating.rs::snap_to_edge` |
+| 两页切换 | 迷你窗 `data-mode="music|device"`。自动（播放→音乐）+ 手动（`#btn-music-to-device` / `#btn-music-view` / Esc）。**播放状态变化与换歌都把手动选择重置为自动** | `FloatingView.svelte` |
+| 按钮放大 | 切歌按钮 25→30px 高（l 档 34）、`winbtn` 24→32、pill 内边距加大；音乐页「← 设备」常显 | 同上 |
+| 赛博朋克电量 | `#cyber-battery`：霓虹 drop-shadow + 刻度环（repeating-conic-gradient）+ 内圈扫描线动画 + 旋转虚线环；百分比带发光文字 | `MainView.svelte`、`app.css` |
+
+### 20.2 在线歌词的关键坑（都用实测定位）
+
+1. **时长过滤会杀死一切**：原实现「时长差 > 20 s 就排除候选」，而播放器/网页经常报一个很短的时长（测试音频 5.5 s vs 真实 200 s），结果永远取不到词。修法：**只有 ≥30 s 才认为时长可信**，不可信时不做时长筛选（网易云与 LRCLIB 两处都改）。
+2. **`Lyrics::default()` 的 `source` 必须是 `none` 而不是空串**：空串让界面分不清「没查」与「查了没有」。
+3. 网易云接口需要 `User-Agent`，否则返回空；`curl -s -L --proto =https` 够用。
+4. 匹配策略：歌手名必须出现在候选歌手列表里（否则宁可不给），歌名全等优先、包含次之。同名不同曲配错词比没有更糟。
+
+### 20.3 本轮门禁（实测）
+
+- `cargo test -p edifier-core` → 95 passed
+- `cargo test -p edifier-connect-next` → **70 passed, 2 ignored**（新增在线歌词 6 项 + `live_netease_fetch_returns_synced_lyrics`（ignored，手动 `--ignored` 跑，实测取到 33 句）+ 播放器名 2 项）
+- `pnpm --dir app run check` → 0 errors 0 warnings
+- `pnpm --dir app tauri build --ci` → 单文件 exe（19:1x 构建）
+- **`cdp-round18.mjs` 32/32**（新功能）：赛博电量组件/发光/刻度环/文字、系统音量读写与静音、主窗进度条拖动、迷你窗 resizable + 上下限、拖到 520×380 后 tier=l 不溢出、按钮 ≥24px、两页互切（按钮/Esc）、律动条 16 根 running、迷你窗进度条跳转、最小 300×188 不溢出
+- **贴边吸附单独实测**：移到右边距 5 px → 1 s 后 `rightGap: 0`（`scripts` 里那条用 `plugin:window|set_position` 需 `{value:{Physical:{x,y}}}` 参数形状，写错会 SKIP）
+- 回归：`cdp-round14` 26/26、`cdp-round15` 26/26、`cdp-round16` 26/26、`cdp-round17` 32/32、`cdp-theme` ALL PASS、`cdp-media` 6/6、`cdp-game-info` 14/14
+- **在线歌词端到端**：Chrome 页面 title=`rainbow2` → `get_lyrics` 返回 `source: "online"`、48 句带时间轴
+
+### 20.4 本轮纪律
+
+1. **尺寸上下限只有一处真源**：`settings.rs` 的 `FLOATING_*_RANGE`，`tauri.conf.json` 与 `floating.rs` 都引用它。改了默认高度（184→196）必须同时改三处，否则 `validate()` 直接失败（本轮就是这样被单测抓住的）。
+2. **Tauri `WindowEvent` 里 `Resized`/`Moved` 的载荷是 `tauri::Window`，不是 `WebviewWindow`**：`snap_to_edge` 的签名要按前者。
+3. **`try_lock` 的 guard 会延长借用**：`if let Ok(g) = arc.try_lock()` 写在函数末尾会触发 E0597，要用 `match ... {};` 加显式分号让它提前析构。
+4. **`$state` 里存「上一次的值」不能写 `$state(playing)`**（Svelte 会警告只捕获初始值），初值给常量、在 `$effect` 里补。
+5. **手动视图要能被状态变化重置**：用户手动切到设备页后，换歌或暂停→播放都应回到自动判断，否则看起来像「音乐模式坏了」。但**手动停在设备页时不该被自动拽回**——这两件事要分开。
+6. **测试断言别写「等于最初捕获的值」**：歌词随播放前进，`↑` 回到的是当前句而不是历史某句。断言应写成「相对上一次往回走了」。
+7. **回归脚本要跟着需求改**：用户明确「不要切换尺寸」后，旧的「三档尺寸按钮」断言必须改成「可拖拽 + 有上下限」，否则脚本会一直报假红。

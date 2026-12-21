@@ -27,7 +27,7 @@ pub struct LyricLine {
 }
 
 /// 一份歌词。
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Lyrics {
     /// 命中的文件路径；没找到就是 `None`。
@@ -36,10 +36,33 @@ pub struct Lyrics {
     pub synced: bool,
     /// LRC 头部 `[offset:±ms]` 声明的整体偏移。正值表示歌词整体**晚**出现。
     pub offset_ms: i64,
+    /// 这份歌词的来源：`local`（设置里的目录）/ `cache`（之前联网落盘）/ `online`
+    /// （刚联网取到）/ `none`（没有歌词）。界面据此显示提示，不猜。
+    pub source: String,
     pub lines: Vec<LyricLine>,
 }
 
+impl Default for Lyrics {
+    /// 「没有歌词」也是一种明确状态，`source` 必须是 `none` 而不是空串——
+    /// 空串会让界面分不清「没查」和「查了没有」。
+    fn default() -> Self {
+        Self {
+            path: None,
+            synced: false,
+            offset_ms: 0,
+            source: "none".to_string(),
+            lines: Vec::new(),
+        }
+    }
+}
+
 impl Lyrics {
+    /// 标上来源（链式，便于 `load` / 在线取词共用）。
+    pub fn with_source(mut self, source: &str) -> Self {
+        self.source = source.to_string();
+        self
+    }
+
     /// 只有测试在用：用来断言「没找到歌词」是空结果而不是错误。
     #[cfg(test)]
     pub fn is_empty(&self) -> bool {
@@ -96,6 +119,7 @@ pub fn parse_lrc(text: &str) -> Lyrics {
             path: None,
             synced: true,
             offset_ms,
+            source: "local".to_string(),
             lines: timed,
         };
     }
@@ -103,6 +127,7 @@ pub fn parse_lrc(text: &str) -> Lyrics {
         path: None,
         synced: false,
         offset_ms,
+        source: "local".to_string(),
         lines: plain
             .into_iter()
             .map(|text| LyricLine { at_ms: 0, text })

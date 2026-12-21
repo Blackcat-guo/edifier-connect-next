@@ -22,6 +22,10 @@
     onconnect,
     ondisconnect,
     onmediacontrol,
+    onseek,
+    volume,
+    onvolume,
+    onmute,
     onsetanc,
     onseteq,
   onopensettings,
@@ -80,6 +84,14 @@
     ondisconnect: () => void;
     /// 系统媒体控制：toggle / play / pause / next / previous。
     onmediacontrol: (action: "toggle" | "play" | "pause" | "next" | "previous") => void;
+    /// 跳转播放位置（毫秒），进度条拖动用。
+    onseek: (positionMs: number) => void;
+    /// 系统音量（WASAPI 默认渲染端点）；null = 还没读到。
+    volume: import("../lib/types").VolumeInfo | null;
+    /// 设系统音量（0.0 – 1.0）。
+    onvolume: (level: number) => void;
+    /// 静音开关。
+    onmute: () => void;
     /// 切档；第二个参数只有「可调增益」档位才用得上（0..31），其它档位传 null。
     onsetanc: (level: number, progress: number | null) => void;
     /// 切窗口模式：mini 与主窗互斥，只显示一个。
@@ -240,6 +252,17 @@
   // 设置项直接读 props、改动即保存：设置页没有「取消」语义，改了就落盘更符合预期。
   const saveShortcut = (v: string) => onsavesettings({ floatingShortcut: v.trim() });
   const saveFeed = (v: string) => onsavesettings({ updateFeed: v.trim() });
+
+  /// 进度条正在拖动时的临时位置（毫秒）；null = 没在拖，显示真实位置。
+  let dragPos = $state<number | null>(null);
+
+  /// 毫秒 → `m:ss`。
+  const fmtMs = (ms: number) => {
+    const total = Math.max(0, Math.round(ms / 1000));
+    const m = Math.floor(total / 60);
+    const s = total % 60;
+    return `${m}:${String(s).padStart(2, "0")}`;
+  };
 
   // ── 多快捷键（用户 2026-12-21 第 7 条）──────────────────────────────────────
   // 动作清单与后端 `settings::SHORTCUT_ACTIONS` 一一对应；两处不同步会被后端校验拒绝。
@@ -413,7 +436,56 @@
             onclick={() => onmediacontrol("next")}>下一首</button
           >
         </div>
-        <p class="hidden-noise mt-2">来自 Windows 系统媒体会话；播放器不支持的控制会置灰。</p>
+
+        <!-- 进度条（可拖动跳转） -->
+        <div class="mt-3 flex items-center gap-2">
+          <span class="num w-10 text-[11px] text-[var(--text-dim)]">{fmtMs(dragPos ?? media.positionMs ?? 0)}</span>
+          <input
+            id="main-media-progress"
+            type="range"
+            class="vol-slider flex-1"
+            min="0"
+            max={media.durationMs ?? 0}
+            step="1000"
+            value={dragPos ?? media.positionMs ?? 0}
+            disabled={!media.durationMs}
+            aria-label="播放进度"
+            oninput={(e) => (dragPos = Number(e.currentTarget.value))}
+            onchange={(e) => {
+              const v = Number(e.currentTarget.value);
+              dragPos = null;
+              onseek(v);
+            }}
+          />
+          <span class="num w-10 text-right text-[11px] text-[var(--text-dim)]">{fmtMs(media.durationMs ?? 0)}</span>
+        </div>
+
+        <!-- 系统音量（WASAPI 默认渲染端点）：SMTC 没有播放器级音量，改的是耳机听到的响度 -->
+        <div class="mt-2 flex items-center gap-2">
+          <button
+            id="btn-main-mute"
+            class="pill"
+            title={volume?.muted ? "取消静音" : "静音"}
+            aria-label={volume?.muted ? "取消静音" : "静音"}
+            onclick={onmute}>{volume?.muted ? "🔇" : "🔊"}</button
+          >
+          <input
+            id="main-volume"
+            type="range"
+            class="vol-slider flex-1"
+            min="0"
+            max="100"
+            step="1"
+            value={Math.round((volume?.level ?? 0) * 100)}
+            disabled={!volume}
+            aria-label="系统音量"
+            onchange={(e) => onvolume(Number(e.currentTarget.value) / 100)}
+          />
+          <span id="main-volume-value" class="num w-10 text-right text-[11px] text-[var(--text-dim)]">
+            {volume ? Math.round(volume.level * 100) : "--"}%
+          </span>
+        </div>
+        <p class="hidden-noise mt-2">来自 Windows 系统媒体会话；播放器不支持的控制会置灰。音量是系统输出音量（默认设备：{volume?.device ?? "未知"}）。</p>
       </section>
     {/if}
 
@@ -526,19 +598,24 @@
     {:else}
       <!-- 顶部：型号 + 电量环 -->
       <section class="card hero-card mb-5 flex items-center gap-5 px-5 py-5 sm:gap-7 sm:px-7 sm:py-6">
+        <!-- 赛博朋克电量：霓虹描边 + 刻度环 + 扫描线 + 旋转虚线（用户 2026-12-21：原来的太丑） -->
         <div
-          class="grid h-28 w-28 shrink-0 place-items-center rounded-full"
-          style="background: conic-gradient(var(--accent) {snap.batteryPercent ?? 0}%, var(--range-track) 0);"
+          class="cyber-batt"
+          id="cyber-battery"
+          role="img"
+          aria-label={`电量 ${snap.connected ? pct(snap.batteryPercent) : "未连接"}`}
+          style="--pct:{snap.connected ? (snap.batteryPercent ?? 0) : 0}%"
         >
-          <div class="grid h-[100px] w-[100px] place-items-center rounded-full bg-[var(--bg-card)]">
+          <span class="cyber-batt__ticks" aria-hidden="true"></span>
+          <span class="cyber-batt__sparks" aria-hidden="true"></span>
+          <span class="cyber-batt__ring" aria-hidden="true"></span>
+          <div class="cyber-batt__core">
             <div class="text-center">
-              <div class="num text-2xl font-semibold tracking-[-0.03em]">{pct(snap.batteryPercent)}</div>
+              <div class="cyber-batt__num text-2xl">{snap.connected ? pct(snap.batteryPercent) : "--"}</div>
               <!-- 充电状态：插线时显示「充电中」，并区分是设备自报还是按插线推断。 -->
               <div
                 id="charge-state"
-                class="mt-0.5 text-[11px]"
-                class:text-[var(--ok)]={snap.charging}
-                class:text-[var(--text-dim)]={!snap.charging}
+                class="cyber-batt__label"
                 title={snap.chargingByCable
                   ? "按「插着 USB 线」判断（本机设备状态命令 0xF2 无回包，读不到设备自报的充电位）"
                   : "来自设备自报的充电状态"}
@@ -955,21 +1032,10 @@
 
       <div class="mb-3 text-[13px] text-[var(--text-dim)]">
         迷你窗大小
-        <div class="mt-1 flex flex-wrap gap-2">
-          {#each [{ label: "紧凑", w: 300, h: 168 }, { label: "标准", w: 320, h: 184 }, { label: "宽松", w: 380, h: 236 }] as opt (opt.label)}
-            <button
-              id={`btn-float-size-${opt.w}`}
-              class="btn px-3 py-1 text-[12px]"
-              class:active={settings.floatingWidth === opt.w && settings.floatingHeight === opt.h}
-              onclick={() => onfloatsize(opt.w, opt.h)}
-            >
-              {opt.label}
-              <span class="ml-1 text-[10px] text-[var(--text-dim)]">{opt.w}×{opt.h}</span>
-            </button>
-          {/each}
-        </div>
-        <p class="mt-1 text-[11px] text-[var(--text-dim)]">
-          迷你窗里右上角的 ⤢ 按钮也能就地切换这三档。改尺寸不会移动窗口位置。
+        <p class="mt-1 text-[12px] leading-relaxed text-[var(--text-dim)]">
+          现在可以直接拖动迷你窗的边框调整大小（最小 300×168，最大 560×420）。当前：
+          <span id="floating-size-now" class="num">{settings.floatingWidth}×{settings.floatingHeight}</span>。
+          拖出来的尺寸会记住，下次打开还是这个大小；布局会跟着尺寸实时重排。
         </p>
       </div>
 
@@ -1145,6 +1211,24 @@
             onchange={(e) => onsavesettings({ musicModeAuto: e.currentTarget.checked })}
           />
           播放音乐时迷你窗自动切到歌词界面
+        </label>
+        <label class="mt-2 flex items-center gap-2 text-[12px]">
+          <input
+            id="chk-online-lyrics"
+            type="checkbox"
+            checked={settings.onlineLyrics}
+            onchange={(e) => onsavesettings({ onlineLyrics: e.currentTarget.checked })}
+          />
+          本地没有歌词时联网取词（只发送歌名与歌手；取到后会缓存到本地）
+        </label>
+        <label class="mt-2 flex items-center gap-2 text-[12px]">
+          <input
+            id="chk-visual-effects"
+            type="checkbox"
+            checked={settings.visualEffects}
+            onchange={(e) => onsavesettings({ visualEffects: e.currentTarget.checked })}
+          />
+          迷你窗音乐界面显示随音乐跳动的律动条
         </label>
       </div>
 

@@ -98,6 +98,9 @@ pub fn ensure_window(app: &AppHandle<Wry>, label: &str, show: bool) -> bool {
                         match builder.build() {
                             Ok(win) => {
                                 eprintln!("[reclaim] 已重建窗口 {label_owned}");
+                                if label_owned == FLOATING {
+                                    crate::floating::apply_limits(&win);
+                                }
                                 if show {
                                     let _ = win.show();
                                     let _ = win.set_focus();

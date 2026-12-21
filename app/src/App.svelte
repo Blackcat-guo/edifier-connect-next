@@ -24,7 +24,7 @@
   /** 系统媒体会话（Windows SMTC）；Android 不轮询，保持 null。 */
   let media = $state<import("./lib/types").MediaInfo | null>(null);
   /** 当前歌词（本地 .lrc）。空 lines 表示没找到。 */
-  let lyrics = $state<import("./lib/types").Lyrics>({ path: null, synced: false, offsetMs: 0, lines: [] });
+  let lyrics = $state<import("./lib/types").Lyrics>({ path: null, synced: false, offsetMs: 0, source: "", lines: [] });
   /// 每秒递增，用来驱动歌词行随时间重算（位置靠外推，不是每拍都问后端）。
   let tick = $state(0);
   /** 背景图 data URL（主窗 / 悬浮窗各一份）。 */
@@ -32,7 +32,7 @@
   let floatingBg = $state<string | null>(null);
   const isAndroid = /Android/i.test(navigator.userAgent);
   let preset = $state<api.Preset>({ enabled: false, ancLevel: null, eqLevel: null, lockAnc: false });
-  let settings = $state<Settings>({ floatingShortcut: "Ctrl+Alt+E", updateFeed: "", knownDevices: [], theme: "dark", watermark: true, autoStandardOnConnect: true, autoConnectLast: true, launchAtStartup: false, floatingWidth: 320, floatingHeight: 184, shortcuts: [], accent: "", mainBackground: "", floatingBackground: "", backgroundDim: 60, lyricsDir: "", idleReclaimMinutes: 0, chargeAlert: true, preferredPlayer: "", lyricOffsetMs: 0, musicModeAuto: true });
+  let settings = $state<Settings>({ floatingShortcut: "Ctrl+Alt+E", updateFeed: "", knownDevices: [], theme: "dark", watermark: true, autoStandardOnConnect: true, autoConnectLast: true, launchAtStartup: false, floatingWidth: 320, floatingHeight: 196, shortcuts: [], accent: "", mainBackground: "", floatingBackground: "", backgroundDim: 60, lyricsDir: "", idleReclaimMinutes: 0, chargeAlert: true, preferredPlayer: "", lyricOffsetMs: 0, musicModeAuto: true, onlineLyrics: true, visualEffects: true });
   let myDevices = $state<import("./lib/types").KnownDevice[]>([]);
   let models = $state<import("./lib/types").ModelInfo[]>([]);
   let updateInfo = $state<UpdateInfo | null>(null);
@@ -240,7 +240,7 @@
     const dir = settings.lyricsDir.trim();
     const key = `${dir}|${media?.title ?? ""}|${media?.artist ?? ""}`;
     if (!dir || !media?.title) {
-      if (lyrics.lines.length) lyrics = { path: null, synced: false, offsetMs: 0, lines: [] };
+      if (lyrics.lines.length) lyrics = { path: null, synced: false, offsetMs: 0, source: "", lines: [] };
       lyricsKey = key;
       return;
     }
@@ -253,7 +253,7 @@
     } catch (e) {
       // 目录不存在等错误不打断播放：清空歌词并在控制台留痕。
       console.warn("读取歌词失败", e);
-      lyrics = { path: null, synced: false, offsetMs: 0, lines: [] };
+      lyrics = { path: null, synced: false, offsetMs: 0, source: "", lines: [] };
     }
   }
 
@@ -379,6 +379,46 @@
       await api.mediaControl(action);
       await refreshMedia();
     });
+
+  // ── 系统音量（WASAPI 默认渲染端点，改的就是耳机响度）────────────────────────
+  let volume = $state<import("./lib/types").VolumeInfo | null>(null);
+
+  async function refreshVolume() {
+    if (isAndroid) return;
+    try {
+      volume = await api.getVolume();
+    } catch (e) {
+      // 读不到音量不弹红条：不影响播放/歌词主链路。
+      console.warn("读取系统音量失败", e);
+    }
+  }
+
+  async function applyVolume(level: number) {
+    try {
+      volume = await api.setVolume(Math.min(1, Math.max(0, level)));
+    } catch (e) {
+      error = `设置音量失败：${String(e)}`;
+    }
+  }
+
+  async function toggleMute() {
+    if (!volume) await refreshVolume();
+    try {
+      volume = await api.setVolumeMuted(!(volume?.muted ?? false));
+    } catch (e) {
+      error = `静音切换失败：${String(e)}`;
+    }
+  }
+
+  /** 进度条拖动：跳到指定毫秒。失败时回读真实位置，进度条会弹回去。 */
+  async function seekMedia(positionMs: number) {
+    try {
+      await api.mediaSeek(positionMs);
+    } catch (e) {
+      error = `跳转失败：${String(e)}`;
+    }
+    await refreshMedia();
+  }
 
   // 打开系统「蓝牙设置」：插线时蓝牙链路常常不通，用户需要一条直达路径手动连接。
   async function openBluetooth() {
@@ -532,16 +572,21 @@
       if (isAndroid) await refreshCodec();
       if (!isAndroid) {
         await refreshMedia();
+        void refreshVolume();
         // 窗口不可见（最小化/被遮住）时不必轮询：每次读都要起一次 WinRT 会话查询。
         const mediaTimer = setInterval(() => {
           if (document.visibilityState === "visible") {
             void refreshMedia();
             void refreshLyrics();
+            void refreshVolume();
           }
         }, 3000);
         unlisteners.push(() => clearInterval(mediaTimer));
         const onVisible = () => {
-          if (document.visibilityState === "visible") void refreshMedia();
+          if (document.visibilityState === "visible") {
+            void refreshMedia();
+            void refreshVolume();
+          }
         };
         document.addEventListener("visibilitychange", onVisible);
         unlisteners.push(() => document.removeEventListener("visibilitychange", onVisible));
@@ -602,6 +647,11 @@
     {lyricIndex}
     playbackPos={playbackPos}
     musicModeAuto={settings.musicModeAuto}
+    visualEffects={settings.visualEffects}
+    {volume}
+    onseek={seekMedia}
+    onvolume={applyVolume}
+    onmute={toggleMute}
     background={floatingBg}
     backgroundDim={settings.backgroundDim}
     floatingWidth={settings.floatingWidth}
@@ -618,6 +668,10 @@
     {codec}
     {media}
     onmediacontrol={controlMedia}
+    onseek={seekMedia}
+    {volume}
+    onvolume={applyVolume}
+    onmute={toggleMute}
     onopensettings={() => void openSettings()}
     onopenbluetooth={() => void openBluetooth()}
     {myDevices}

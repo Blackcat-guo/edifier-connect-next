@@ -20,11 +20,17 @@ pub const DEFAULT_UPDATE_FEED: &str =
 
 /// 迷你窗默认尺寸（逻辑像素）。与 `tauri.conf.json` 的初始值保持一致。
 pub const DEFAULT_FLOATING_W: u32 = 320;
-pub const DEFAULT_FLOATING_H: u32 = 184;
+pub const DEFAULT_FLOATING_H: u32 = 196;
 
 /// 迷你窗尺寸允许范围。太小会挤掉媒体行，太大就失去「迷你」的意义。
-pub const FLOATING_W_RANGE: (u32, u32) = (280, 560);
-pub const FLOATING_H_RANGE: (u32, u32) = (150, 420);
+/// 用户 2026-12-21 第 9 轮：悬浮窗要能拖动调整大小，这里是最小/最大边界。
+pub const FLOATING_W_RANGE: (u32, u32) = (300, 560);
+pub const FLOATING_H_RANGE: (u32, u32) = (188, 420);
+/// 上下限的别名（窗口约束那边用更直白的名字）。
+pub const MIN_FLOATING_W: u32 = FLOATING_W_RANGE.0;
+pub const MAX_FLOATING_W: u32 = FLOATING_W_RANGE.1;
+pub const MIN_FLOATING_H: u32 = FLOATING_H_RANGE.0;
+pub const MAX_FLOATING_H: u32 = FLOATING_H_RANGE.1;
 
 /// 主题取值（需求 15）。`system` 跟随系统深浅色。
 pub const THEMES: [&str; 3] = ["dark", "light", "system"];
@@ -100,6 +106,14 @@ pub struct AppSettings {
     /// 检测到音乐正在播放时，迷你窗自动切到「音乐模式」界面（用户 2026-12-21 第 8 轮第 1 条）。
     #[serde(default = "default_true")]
     pub music_mode_auto: bool,
+    /// 本地没有歌词时允许联网取词（只发送歌名与歌手）。
+    ///
+    /// 默认开：用户明确要求「必须有歌词」。关掉后只用本地目录与已缓存的结果。
+    #[serde(default = "default_true")]
+    pub online_lyrics: bool,
+    /// 随音乐跳动的特效（迷你窗音乐模式）。
+    #[serde(default = "default_true")]
+    pub visual_effects: bool,
 }
 
 /// 一条「动作 → 快捷键」绑定。动作名是固定枚举（见 `SHORTCUT_ACTIONS`）。
@@ -204,6 +218,8 @@ impl Default for AppSettings {
             preferred_player: String::new(),
             lyric_offset_ms: 0,
             music_mode_auto: true,
+            online_lyrics: true,
+            visual_effects: true,
         }
     }
 }
@@ -607,6 +623,8 @@ mod tests {
             preferred_player: "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".into(),
             lyric_offset_ms: -250,
             music_mode_auto: false,
+            online_lyrics: false,
+            visual_effects: false,
         };
         save(&dir, &s).unwrap();
         assert_eq!(load(&dir), s);
