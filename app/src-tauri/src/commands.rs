@@ -359,9 +359,26 @@ pub async fn get_codec_status() -> Result<CodecStatus, String> {
 ///
 /// 这是「桌面歌词」的前置能力（需求 17）：先能稳定读到歌名/歌手/播放状态，
 /// 再谈歌词来源。Android 侧暂不提供（返回不可用）。
+///
+/// `preferred` 来自 `settings.preferredPlayer`：指定了播放器就优先读它，
+/// 没指定（空串）跟随系统当前会话。见 `media::pick_session` 的回落规则。
 #[tauri::command]
-pub async fn get_media_info() -> crate::media::MediaInfo {
-    crate::media::snapshot().await
+pub async fn get_media_info(
+    state: State<'_, AppState>,
+) -> Result<crate::media::MediaInfo, String> {
+    let preferred = state.settings.lock().await.preferred_player.clone();
+    Ok(crate::media::snapshot(&preferred).await)
+}
+
+/// 列出当前所有 SMTC 媒体会话：识别「现在正在用哪个播放器」，也给设置页当候选。
+///
+/// 只读枚举，不改变任何会话状态。非 Windows 返回空表。
+#[tauri::command]
+pub async fn list_media_sessions(
+    state: State<'_, AppState>,
+) -> Result<Vec<crate::media::MediaSessionInfo>, String> {
+    let preferred = state.settings.lock().await.preferred_player.clone();
+    Ok(crate::media::list_sessions(&preferred).await)
 }
 
 /// 读当前这首歌的歌词（悬浮窗歌词显示，用户 2026-12-21 第 5 条）。
@@ -370,11 +387,14 @@ pub async fn get_media_info() -> crate::media::MediaInfo {
 /// （不是错误）——界面据此显示「未找到歌词」，而不是弹红条。
 #[tauri::command]
 pub async fn get_lyrics(state: State<'_, AppState>) -> Result<crate::lyrics::Lyrics, String> {
-    let dir = state.settings.lock().await.lyrics_dir.clone();
+    let (dir, preferred) = {
+        let s = state.settings.lock().await;
+        (s.lyrics_dir.clone(), s.preferred_player.clone())
+    };
     if dir.trim().is_empty() {
         return Ok(crate::lyrics::Lyrics::default());
     }
-    let info = crate::media::snapshot().await;
+    let info = crate::media::snapshot(&preferred).await;
     let Some(title) = info.title else {
         return Ok(crate::lyrics::Lyrics::default());
     };
@@ -475,8 +495,9 @@ pub async fn read_background(
 ///
 /// 播放器可以拒绝（例如直播流没有「下一首」），拒绝时返回中文错误，不假装成功。
 #[tauri::command]
-pub async fn media_control(action: String) -> Result<(), String> {
-    crate::media::control(&action).await
+pub async fn media_control(action: String, state: State<'_, AppState>) -> Result<(), String> {
+    let preferred = state.settings.lock().await.preferred_player.clone();
+    crate::media::control(&action, &preferred).await
 }
 
 /// 开/关常驻通知（需求 10：通知栏切降噪 + 显示采样率）。

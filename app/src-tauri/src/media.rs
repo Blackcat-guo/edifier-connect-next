@@ -69,12 +69,76 @@ impl MediaAction {
     }
 }
 
-/// 读当前媒体会话。没有活动会话返回 `MediaInfo::default()`。
-pub async fn snapshot() -> MediaInfo {
+/// 一个 SMTC 媒体会话（用于「识别当前正在用的播放器」与播放器预设选择）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaSessionInfo {
+    /// 会话来源的 AUMID（如 `SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify`）。
+    pub source_app: String,
+    /// 面向用户的短名（由 `player_label` 从 AUMID 推出，例如 Spotify / 网易云音乐）。
+    pub label: String,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub playing: bool,
+    /// 是不是系统当前的「正在播放」会话。
+    pub is_current: bool,
+    /// 用户是否指定监控它。
+    pub preferred: bool,
+}
+
+/// 把 AUMID 翻译成用户认得的播放器名。
+///
+/// 不查注册表、不猜：只按 AUMID 前缀匹配一份常见播放器的内置表，认不出就原样返回
+/// AUMID（截断显示），**不编一个名字**。这份表同时用于设置页的「播放器预设」。
+pub fn player_label(aumid: &str) -> String {
+    const KNOWN: [(&str, &str); 23] = [
+        ("spotify", "Spotify"),
+        ("qqmusic", "QQ音乐"),
+        ("cloudmusic", "网易云音乐"),
+        ("netease", "网易云音乐"),
+        ("kugou", "酷狗音乐"),
+        ("kwmusic", "酷我音乐"),
+        ("kuwo", "酷我音乐"),
+        ("apple", "Apple Music"),
+        ("itunes", "iTunes"),
+        ("foobar2000", "foobar2000"),
+        ("musicbee", "MusicBee"),
+        ("zunemusic", "媒体播放器"),
+        ("aimp", "AIMP"),
+        ("potplayer", "PotPlayer"),
+        ("migu", "咪咕音乐"),
+        ("winamp", "Winamp"),
+        ("mediamonkey", "MediaMonkey"),
+        ("strawberry", "Strawberry"),
+        ("lxmusic", "洛雪音乐"),
+        ("yesplaymusic", "YesPlayMusic"),
+        // 浏览器里放歌也会走 SMTC；标出来，免得用户看到一串 AUMID 不知道是谁。
+        ("chrome", "Chrome 网页媒体"),
+        ("msedge", "Edge 网页媒体"),
+        ("firefox", "Firefox 网页媒体"),
+    ];
+    let lower = aumid.to_lowercase();
+    for (needle, label) in KNOWN {
+        if lower.contains(needle) {
+            return label.to_string();
+        }
+    }
+    // 认不出就保留原名：太长时截断，不带猜测。
+    if aumid.chars().count() > 28 {
+        format!("{}…", aumid.chars().take(27).collect::<String>())
+    } else {
+        aumid.to_string()
+    }
+}
+
+/// 读当前媒体会话。`preferred` 非空时优先读该播放器的会话，找不到再回落到系统当前会话。
+/// 没有活动会话返回 `MediaInfo::default()`。
+pub async fn snapshot(preferred: &str) -> MediaInfo {
     #[cfg(windows)]
     {
-        return match worker::run(|| async {
-            match win::read().await {
+        let preferred = preferred.to_string();
+        return match worker::run(move || async move {
+            match win::read(&preferred).await {
                 Ok(info) => Ok(info),
                 Err(e) => {
                     // 没有会话是常态，read() 用 Ok(default) 表示；走到这里才是异常。
@@ -94,20 +158,55 @@ pub async fn snapshot() -> MediaInfo {
     }
     #[cfg(not(windows))]
     {
+        let _ = preferred;
         MediaInfo::default()
     }
 }
 
-/// 执行一次媒体控制。没有会话/播放器拒绝都会返回中文错误。
-pub async fn control(action: &str) -> Result<(), String> {
-    let action = MediaAction::parse(action)?;
+/// 列出所有 SMTC 媒体会话（识别当前在用的播放器 + 给设置页列候选）。
+///
+/// 非 Windows 返回空表（SMTC 是 Windows 专属）。
+pub async fn list_sessions(preferred: &str) -> Vec<MediaSessionInfo> {
     #[cfg(windows)]
     {
-        return worker::run(move || async move { win::control(action).await }).await;
+        let preferred = preferred.to_string();
+        let preferred_for_job = preferred.clone();
+        return match worker::run(move || async move { win::list_sessions(&preferred_for_job).await })
+            .await
+        {
+            Ok(list) => list
+                .into_iter()
+                .map(|mut s| {
+                    s.label = player_label(&s.source_app);
+                    s.preferred = !preferred.is_empty() && s.source_app == preferred;
+                    s
+                })
+                .collect(),
+            Err(e) => {
+                eprintln!("[media] 枚举媒体会话失败：{e}");
+                Vec::new()
+            }
+        };
     }
     #[cfg(not(windows))]
     {
-        let _ = action;
+        let _ = preferred;
+        Vec::new()
+    }
+}
+
+/// 执行一次媒体控制。没有会话/播放器拒绝都会返回中文错误。
+/// `preferred` 与 `snapshot` 用同一套会话选择逻辑，保证「看到谁就控制谁」。
+pub async fn control(action: &str, preferred: &str) -> Result<(), String> {
+    let action = MediaAction::parse(action)?;
+    #[cfg(windows)]
+    {
+        let preferred = preferred.to_string();
+        return worker::run(move || async move { win::control(action, &preferred).await }).await;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (action, preferred);
         Err("当前平台未实现系统媒体控制（仅 Windows 提供 SMTC）".into())
     }
 }
@@ -227,13 +326,37 @@ mod win {
         }
     }
 
-    async fn current_session() -> Result<Option<GlobalSystemMediaTransportControlsSession>, String>
-    {
-        let manager = wait_op(
+    /// 拿到会话管理器。
+    async fn manager() -> Result<GlobalSystemMediaTransportControlsSessionManager, String> {
+        wait_op(
             GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
                 .map_err(|e| format!("申请媒体会话管理器失败：{e}"))?,
         )
-        .await?;
+        .await
+    }
+
+    /// 按「用户指定的播放器 → 系统当前会话」的顺序挑一个会话来读/控。
+    ///
+    /// 指定了但该播放器没在运行（或没注册 SMTC）时回落到系统当前会话——否则用户指定过
+    /// 一个没开的播放器后，界面会永远显示「没有媒体」，看起来像坏了。
+    async fn pick_session(
+        preferred: &str,
+    ) -> Result<Option<GlobalSystemMediaTransportControlsSession>, String> {
+        let manager = manager().await?;
+        let want = preferred.trim();
+        if !want.is_empty() {
+            if let Ok(sessions) = manager.GetSessions() {
+                for session in sessions {
+                    if session
+                        .SourceAppUserModelId()
+                        .map(|id| id.to_string() == want)
+                        .unwrap_or(false)
+                    {
+                        return Ok(Some(session));
+                    }
+                }
+            }
+        }
         match manager.GetCurrentSession() {
             Ok(session) => Ok(Some(session)),
             // 没有正在播放/暂停的媒体会话：正常状态，不算错误。
@@ -241,8 +364,67 @@ mod win {
         }
     }
 
-    pub async fn read() -> Result<MediaInfo, String> {
-        let Some(session) = current_session().await? else {
+    /// 枚举全部会话（设置页据此列出正在运行的播放器）。
+    pub async fn list_sessions(
+        preferred: &str,
+    ) -> Result<Vec<super::MediaSessionInfo>, String> {
+        let manager = manager().await?;
+        let sessions = manager
+            .GetSessions()
+            .map_err(|e| format!("枚举媒体会话失败：{e}"))?;
+        let current_id = manager
+            .GetCurrentSession()
+            .ok()
+            .and_then(|s| s.SourceAppUserModelId().ok())
+            .map(|id| id.to_string());
+        let want = preferred.trim();
+        let mut out = Vec::new();
+        for session in sessions {
+            let source_app = session
+                .SourceAppUserModelId()
+                .map(|id| id.to_string())
+                .unwrap_or_default();
+            if source_app.is_empty() {
+                continue;
+            }
+            let (title, artist) = match session.TryGetMediaPropertiesAsync() {
+                Ok(op) => match wait_op(op).await {
+                    Ok(props) => (
+                        props.Title().ok().and_then(non_empty),
+                        props.Artist().ok().and_then(non_empty),
+                    ),
+                    Err(_) => (None, None),
+                },
+                Err(_) => (None, None),
+            };
+            let playing = session
+                .GetPlaybackInfo()
+                .and_then(|p| p.PlaybackStatus())
+                .map(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+                .unwrap_or(false);
+            out.push(super::MediaSessionInfo {
+                is_current: current_id.as_deref() == Some(source_app.as_str()),
+                preferred: !want.is_empty() && source_app == want,
+                playing,
+                title,
+                artist,
+                source_app,
+                label: String::new(),
+            });
+        }
+        // 正在播放的排前面，其次系统当前会话，其余按原顺序。
+        out.sort_by_key(|s| {
+            (
+                !s.playing,
+                !s.is_current,
+                !s.preferred,
+            )
+        });
+        Ok(out)
+    }
+
+    pub async fn read(preferred: &str) -> Result<MediaInfo, String> {
+        let Some(session) = pick_session(preferred).await? else {
             return Ok(MediaInfo::default());
         };
         let props = wait_op(
@@ -310,8 +492,8 @@ mod win {
             .unwrap_or(0)
     }
 
-    pub async fn control(action: MediaAction) -> Result<(), String> {
-        let Some(session) = current_session().await? else {
+    pub async fn control(action: MediaAction, preferred: &str) -> Result<(), String> {
+        let Some(session) = pick_session(preferred).await? else {
             return Err("没有正在播放的媒体会话".into());
         };
         let playing = session
@@ -360,6 +542,22 @@ mod win {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn player_label_recognizes_mainstream_players() {
+        // AUMID 形如 `SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify` / `cloudmusic.exe`，
+        // 只按子串认；认不出要原样返回，不能编一个名字。
+        assert_eq!(player_label("SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify"), "Spotify");
+        assert_eq!(player_label("cloudmusic.exe"), "网易云音乐");
+        assert_eq!(player_label("QQMusic.exe"), "QQ音乐");
+        assert_eq!(player_label("kugou.exe"), "酷狗音乐");
+        assert_eq!(player_label("KwMusic.exe"), "酷我音乐");
+        assert_eq!(player_label("AppleInc.AppleMusic"), "Apple Music");
+        assert_eq!(player_label("foobar2000.exe"), "foobar2000");
+        assert_eq!(player_label("unknownplayer.exe"), "unknownplayer.exe");
+        let long = "a".repeat(60);
+        assert!(player_label(&long).ends_with('…'), "认不出的长 AUMID 要截断");
+    }
 
     #[test]
     fn media_actions_accept_only_known_names() {

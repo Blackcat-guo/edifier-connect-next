@@ -32,7 +32,7 @@
   let floatingBg = $state<string | null>(null);
   const isAndroid = /Android/i.test(navigator.userAgent);
   let preset = $state<api.Preset>({ enabled: false, ancLevel: null, eqLevel: null, lockAnc: false });
-  let settings = $state<Settings>({ floatingShortcut: "Ctrl+Alt+E", updateFeed: "", knownDevices: [], theme: "dark", watermark: true, autoStandardOnConnect: true, autoConnectLast: true, launchAtStartup: false, floatingWidth: 320, floatingHeight: 184, shortcuts: [], accent: "", mainBackground: "", floatingBackground: "", backgroundDim: 60, lyricsDir: "", idleReclaimMinutes: 0, chargeAlert: true });
+  let settings = $state<Settings>({ floatingShortcut: "Ctrl+Alt+E", updateFeed: "", knownDevices: [], theme: "dark", watermark: true, autoStandardOnConnect: true, autoConnectLast: true, launchAtStartup: false, floatingWidth: 320, floatingHeight: 184, shortcuts: [], accent: "", mainBackground: "", floatingBackground: "", backgroundDim: 60, lyricsDir: "", idleReclaimMinutes: 0, chargeAlert: true, preferredPlayer: "", lyricOffsetMs: 0, musicModeAuto: true });
   let myDevices = $state<import("./lib/types").KnownDevice[]>([]);
   let models = $state<import("./lib/types").ModelInfo[]>([]);
   let updateInfo = $state<UpdateInfo | null>(null);
@@ -275,16 +275,16 @@
   });
 
   /**
-   * 当前该显示的歌词行。
+   * 当前歌词行的下标（0-based），前奏阶段为 -1。
    *
-   * 用外推后的播放位置在当前行上二分；`offsetMs` 按 LRC 通行约定处理（正值 = 歌词
-   * 整体晚出现，所以比较时从位置里减掉）。前奏阶段（还没到第一行）返回 null，
-   * 免得把第一句提前挂在屏幕上。
+   * 位置 = 外推后的播放位置；偏移 = LRC 自带的 `[offset:]` + 用户在设置里手动微调
+   * （`settings.lyricOffsetMs`，两者都是「正值 = 歌词晚出现」）。二分找「最后一个
+   * atMs <= t 的行」。
    */
-  const currentLyric = $derived.by(() => {
+  const lyricIndex = $derived.by(() => {
     const pos = playbackPos;
-    if (!lyrics.synced || !lyrics.lines.length || pos === null) return null;
-    const t = pos - (lyrics.offsetMs || 0);
+    if (!lyrics.synced || !lyrics.lines.length || pos === null) return -1;
+    const t = pos - (lyrics.offsetMs || 0) - (settings.lyricOffsetMs || 0);
     let lo = 0;
     let hi = lyrics.lines.length - 1;
     let hit = -1;
@@ -297,8 +297,11 @@
         hi = mid - 1;
       }
     }
-    return hit >= 0 ? lyrics.lines[hit].text : null;
+    return hit;
   });
+
+  /** 当前该显示的歌词行文本；没有就是 null。 */
+  const currentLyric = $derived(lyricIndex >= 0 ? lyrics.lines[lyricIndex].text : null);
 
   /**
    * 应用自定义强调色（用户 2026-12-21 第 6 条 DIY 主题）。
@@ -580,6 +583,8 @@
       unlisteners.push(
         await api.onSettingsChanged((next) => {
           settings = next;
+          // 歌词目录/播放器可能刚变：立刻重算，不等下一次 3 s 轮询。
+          void refreshLyrics();
         }),
       );
     })();
@@ -593,6 +598,10 @@
     {busy}
     {media}
     lyric={currentLyric}
+    {lyrics}
+    {lyricIndex}
+    playbackPos={playbackPos}
+    musicModeAuto={settings.musicModeAuto}
     background={floatingBg}
     backgroundDim={settings.backgroundDim}
     floatingWidth={settings.floatingWidth}

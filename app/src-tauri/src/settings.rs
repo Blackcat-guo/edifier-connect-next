@@ -88,6 +88,18 @@ pub struct AppSettings {
     /// 电量充到 100% 时弹提示。
     #[serde(default = "default_true")]
     pub charge_alert: bool,
+    /// 指定要监控的播放器（AUMID，如 `SpotifyAB.SpotifyMusic_...!Spotify`）。
+    ///
+    /// 空串 = 跟随系统当前会话（SMTC 的 `GetCurrentSession`）。指定后优先读该播放器；
+    /// 它不在运行时回落到系统当前会话，避免「指定了一个没开的播放器就永远没歌词」。
+    #[serde(default)]
+    pub preferred_player: String,
+    /// 歌词整体偏移微调（毫秒，正值 = 歌词晚出现）。加到 LRC 自带 `[offset:]` 之上。
+    #[serde(default)]
+    pub lyric_offset_ms: i64,
+    /// 检测到音乐正在播放时，迷你窗自动切到「音乐模式」界面（用户 2026-12-21 第 8 轮第 1 条）。
+    #[serde(default = "default_true")]
+    pub music_mode_auto: bool,
 }
 
 /// 一条「动作 → 快捷键」绑定。动作名是固定枚举（见 `SHORTCUT_ACTIONS`）。
@@ -189,6 +201,9 @@ impl Default for AppSettings {
             lyrics_dir: String::new(),
             idle_reclaim_minutes: 0,
             charge_alert: true,
+            preferred_player: String::new(),
+            lyric_offset_ms: 0,
+            music_mode_auto: true,
         }
     }
 }
@@ -234,6 +249,24 @@ impl AppSettings {
             return Err(format!(
                 "空闲回收时间不能超过 {IDLE_RECLAIM_MAX_MINUTES} 分钟，收到 {}",
                 self.idle_reclaim_minutes
+            ));
+        }
+        if !(-30_000..=30_000).contains(&self.lyric_offset_ms) {
+            return Err(format!(
+                "歌词偏移必须在 -30000..30000 毫秒之间，收到 {}",
+                self.lyric_offset_ms
+            ));
+        }
+        // 播放器 AUMID 只允许字母数字与 . _ - ! ，不接受任意字符（它会进日志与设置文件）。
+        if !self.preferred_player.is_empty()
+            && !self
+                .preferred_player
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '!'))
+        {
+            return Err(format!(
+                "播放器标识不合法：{}（应为 AUMID，只含字母数字与 . _ - !）",
+                self.preferred_player
             ));
         }
         if self.shortcuts.len() > SHORTCUT_ACTIONS.len() {
@@ -522,6 +555,26 @@ mod tests {
         assert!(parsed.lyrics_dir.is_empty());
         assert_eq!(parsed.idle_reclaim_minutes, 0);
         assert!(parsed.charge_alert);
+        assert!(parsed.preferred_player.is_empty(), "旧存档默认跟随系统当前会话");
+        assert_eq!(parsed.lyric_offset_ms, 0);
+        assert!(parsed.music_mode_auto, "音乐模式自动切换默认开");
+    }
+
+    #[test]
+    fn player_and_lyric_offset_fields_are_validated() {
+        let mut s = AppSettings::default();
+        s.preferred_player = "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".into();
+        assert!(s.validate().is_ok(), "合法 AUMID 应通过");
+        s.preferred_player = "C:\\Program Files\\evil.exe".into();
+        assert!(s.validate().is_err(), "带路径分隔符的标识要拒绝");
+        s.preferred_player.clear();
+
+        s.lyric_offset_ms = -500;
+        assert!(s.validate().is_ok());
+        s.lyric_offset_ms = 30_001;
+        assert!(s.validate().is_err(), "超过 30 s 的偏移要拒绝");
+        s.lyric_offset_ms = -30_001;
+        assert!(s.validate().is_err());
     }
 
     #[test]
@@ -551,6 +604,9 @@ mod tests {
             lyrics_dir: "D:\\Lyrics".into(),
             idle_reclaim_minutes: 15,
             charge_alert: false,
+            preferred_player: "SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify".into(),
+            lyric_offset_ms: -250,
+            music_mode_auto: false,
         };
         save(&dir, &s).unwrap();
         assert_eq!(load(&dir), s);

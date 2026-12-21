@@ -664,3 +664,40 @@ pnpm tauri android build --apk --debug --target aarch64
 - 改设置后要 `emit("settings-changed")`：两个窗口各有自己一份 `settings` 前端状态。
 - 快捷键动作 label 不要写已删的旧文案（此前把「耳机软关机」写进快捷键 label，被 cdp-round14 的「旧文案已消失」断言抓住）→ 改「立即关机」。
 - Chrome 是唯一可用的 SMTC 播放源（无播放器时）：`chrome.exe --user-data-dir=%TEMP%\chrome-smtc-test --autoplay-policy=no-user-gesture-required file:///.../play.html`（页面 `<title>` 就是 SMTC 标题；`durationMs` 来自 audio 元素）。
+
+## 19. 2026-12-21 第 8 轮：迷你窗音乐模式 + 歌词翻页 + 播放器识别
+
+用户原话：「1.我要的是能够在迷你窗上显示歌词，可以让迷你窗有一个上下翻页的功能，检测到音乐播放的时候，就自动切换到专门播放音乐的界面，只在右上角显示小圆圈电量，然后下面显示歌词和切换歌曲。2.要能识别或者指定音乐播放器，用于监控歌曲歌词。3.思考并添加更过相关实用功能。」补充：「指定播放器是识别当前正在使用的音乐播放器，然后监控，并且以预设能识别主流播放器。」
+
+### 19.1 做了什么
+
+| 项 | 做法 | 位置 |
+|---|---|---|
+| 音乐模式自动切换 | `FloatingView` 增加 `data-mode="music|device"`。`music = musicModeAuto && media.available && media.playing && !manualDevice`。暂停/无媒体 → 自动回设备界面并把「手动回设备」标记复位 | `FloatingView.svelte` |
+| 音乐模式界面 | 顶栏右侧只有一个很小的圆环电量（`#music-battery`，22/26/30 px 随窗高）；中间歌词（上一句淡 / 当前句高亮 / 下一句）；底部 `⏮ ⏸ ⏭`（沿用 `#btn-float-media-*` 三个 id）+ 歌名 + 细进度条 `#music-progress`；窗口按钮改为悬停才显示（`hovered`），按 `设备`（`#btn-music-to-device`）或 Esc 手动回设备界面 | `FloatingView.svelte` |
+| 歌词上下翻页 | `pinned: number|null` 存「手动翻到的那一行」：翻页时 `focus = clamp((pinned ?? baseIndex) + delta, 0, n-1)`，翻回当前句自动解除 pin。入口三处：右侧 `#btn-lyric-prev/#btn-lyric-next`（▲▼）、键盘 ↑↓、滚轮。离开当前句时出现 `#btn-lyric-back`「回到当前 · i/n」；停手 8 s 自动回到跟随；换歌清 pin | `FloatingView.svelte` |
+| 播放器识别 | `media::list_sessions(preferred)` 枚举 `GetSessions()`（返回 AUMID/标题/歌手/playing/isCurrent/preferred），按「播放中 → 当前会话 → 指定」排序；`player_label()` 内置 23 条主线播放器关键词表（Spotify/QQ音乐/网易云/酷狗/酷我/Apple Music/iTunes/foobar2000/MusicBee/媒体播放器/AIMP/PotPlayer/咪咕/Winamp/MediaMonkey/Strawberry/洛雪/YesPlayMusic/Chrome/Edge/Firefox），认不出原样返回（长 AUMID 截断） | `media.rs`、命令 `list_media_sessions` |
+| 指定播放器 | `settings.preferredPlayer`（AUMID，仅允许字母数字 `. _ - !`）；`pick_session(preferred)`：指定且该会话在 → 用它，否则回落 `GetCurrentSession()`（指定了一个没开的播放器不能变成「永远没媒体」）。`snapshot/control/get_lyrics` 都走同一套选择，**看到谁就控制谁** | `media.rs`、`settings.rs`、`commands.rs` |
+| 实用功能 | 歌词整体偏移微调 `settings.lyricOffsetMs`（−0.5s / +0.5s / 归零，界线 ±30 s，叠加在 LRC `[offset:]` 上）；无歌词时显示歌名+歌手（`#music-no-lyric`）而不是假装有词；进度条；`musicModeAuto` 可关（关掉就永远停在设备界面） | `App.svelte`、`MainView.svelte`、`FloatingView.svelte` |
+| 设置界面 | 主窗设置卡新增「音乐播放器与歌词」：`#sel-preferred-player`（自动 + 检测到的播放器）、`#btn-scan-players`、`#player-detected` 文案、`#btn-lyric-offset-minus/plus/reset`、`#lyric-offset-value`、`#chk-music-mode` | `MainView.svelte` |
+
+另修：`set_settings` 的 `settings-changed` 广播到达后立刻 `refreshLyrics()`（原来要等下一次 3 s 轮询，表现是「清空歌词目录后悬浮窗还挂着旧歌词」——CDP 抓到）。
+
+### 19.2 本轮门禁（实测）
+
+- `cargo test -p edifier-core` → 95 passed
+- `cargo test -p edifier-connect-next` → **65 passed, 1 ignored**（新增 `player_label_recognizes_mainstream_players`、settings `player_and_lyric_offset_fields_are_validated` 与旧存档默认值断言）
+- `pnpm --dir app run check` → 0 errors 0 warnings
+- `pnpm --dir app tauri build --ci` → 单文件 exe 13,776,384 B（17:23）
+- **`cdp-round17.mjs` → 32/32**：自动进音乐模式 / 小圆环位置尺寸 / 三行歌词 / ▲▼ 翻页 / ↑↓ / 滚轮 / 回到当前 / 设备按钮 / 暂停退出+恢复进入 / 无歌词降级 / 关自动模式 / 播放器识别与指定+不存在回落 / 偏移按钮
+- 回归（停掉 Chrome 让媒体为空，即设备模式）：`cdp-round14.mjs` 26/26、`cdp-round15.mjs` 26/26、`cdp-round16.mjs` 26/26、`cdp-theme.mjs` ALL PASS、`cdp-game-info.mjs` 13/13、`cdp-round16b.mjs`（播放中、音乐模式）10/10
+
+### 19.3 本轮坑
+
+- **播放器名识别别写死到「某软件.exe」**：SMTC 的 AUMID 五花八门（`SpotifyAB.SpotifyMusic_...!Spotify`、`cloudmusic.exe`、`Chrome.xxxx...`），只能按子串认；认不出要原样显示，不能编名字。
+- **「指定播放器」必须有回落**：否则用户指定过某个播放器后又换成另一个，界面永远显示没媒体。
+- **Tauri async 命令带 `State<'_, T>` 参数时必须返回 `Result<_, _>`**（`AsyncCommandMustReturnResult`），`get_media_info` / `list_media_sessions` 都改成了 `Result`。
+- **`hide()` 不触发窗口事件**（§18）之外，本轮再确认：`Windows` 的 `WindowEvent` 里没有「可见性变化」，空闲回收只能轮询 `is_visible()`。
+- **Chrome 当 SMTC 测试源要加参数**：无头/后台窗口会被 Chrome 的 occlusion 节流导致音频 `readyState=0` 不播放。可用：`chrome.exe --user-data-dir=%TEMP%\chrome-smtc-test5 --no-first-run --no-default-browser-check --autoplay-policy=no-user-gesture-required --disable-features=CalculateNativeWinOcclusion --disable-background-timer-throttling --disable-renderer-backgrounding file:///.../play.html`，并用 `WScript.Shell.AppActivate(pid)` 把窗口提到前台。页面 `<title>` 就是 SMTC 标题，`<audio src="song.wav" autoplay loop>`（用 `C:\Windows\Media\Alarm01.wav` 更稳，自己合成的 wav 在某些时候 `readyState=0`）。
+- **音乐模式会让「设备模式」的旧 CDP 断言全部失效**（迷你窗里没有档位 pill 了）：跑 round14/15 之前先停掉播放源，或接受旧的迷你窗断言不适用。
+- `svelte-check` 的 `a11y_no_static_element_interactions`：根节点挂 `onmouseenter/onmouseleave` 要有 role，给 `.floating-root` 加了 `role="region" aria-label="迷你窗"`。

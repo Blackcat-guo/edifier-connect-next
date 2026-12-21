@@ -1,7 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
-  import type { FoundDevice, Settings, StateDto, UpdateInfo } from "../lib/types";
+  import * as api from "../lib/api";
+  import type { FoundDevice, MediaSessionInfo, Settings, StateDto, UpdateInfo } from "../lib/types";
   import type { Preset } from "../lib/api";
 
   let {
@@ -286,6 +287,38 @@
     next.splice(index, 1);
     onsavesettings({ shortcuts: next });
   }
+
+  // ── 音乐播放器识别（第 8 轮，用户 2026-12-21）────────────────────────────────
+  /// 当前通过 SMTC 检测到的播放器会话。
+  let playerSessions = $state<MediaSessionInfo[]>([]);
+
+  async function scanPlayers() {
+    if (isAndroid) return;
+    try {
+      playerSessions = await api.listMediaSessions();
+    } catch (e) {
+      console.warn("枚举媒体会话失败", e);
+      playerSessions = [];
+    }
+  }
+  onMount(() => {
+    void scanPlayers();
+  });
+
+  /// 下拉候选：检测到的播放器（按 AUMID 去重）+ 已保存但当前没运行的那个。
+  const playerOptions = $derived.by(() => {
+    const seen = new Set<string>();
+    const out: Array<{ id: string; label: string }> = [];
+    for (const s of playerSessions) {
+      if (!s.sourceApp || seen.has(s.sourceApp)) continue;
+      seen.add(s.sourceApp);
+      out.push({ id: s.sourceApp, label: s.label });
+    }
+    if (settings.preferredPlayer && !seen.has(settings.preferredPlayer)) {
+      out.push({ id: settings.preferredPlayer, label: `已指定：${settings.preferredPlayer}` });
+    }
+    return out;
+  });
 </script>
 
 <div class="flex h-full flex-col">
@@ -1051,6 +1084,68 @@
         <p class="mt-1 text-[11px] text-[var(--text-dim)]">
           图片会被复制进应用配置目录，原文件移动或删除都不影响。支持 png/jpg/webp/bmp，20 MB 以内。
         </p>
+      </div>
+
+      <!-- 播放器识别与歌词微调（第 8 轮，用户 2026-12-21）。 -->
+      <div class="mb-3 text-[13px] text-[var(--text-dim)]">
+        音乐播放器与歌词
+        <div class="mt-1 flex flex-wrap items-center gap-2 text-[12px]">
+          <select
+            id="sel-preferred-player"
+            class="rounded-lg border border-[var(--line)] bg-[var(--bg-input)] px-2 py-1 text-[12px] text-[var(--text)]"
+            value={settings.preferredPlayer}
+            onchange={(e) => onsavesettings({ preferredPlayer: e.currentTarget.value })}
+          >
+            <option value="">自动（跟随系统当前播放）</option>
+            {#each playerOptions as p (p.id)}
+              <option value={p.id}>{p.label}</option>
+            {/each}
+          </select>
+          <button id="btn-scan-players" class="pill text-[12px]" onclick={scanPlayers}>
+            重新检测
+          </button>
+        </div>
+        <p id="player-detected" class="mt-1 text-[11px] text-[var(--text-dim)]">
+          {#if playerSessions.length === 0}
+            当前没有检测到任何音乐播放器（打开播放器并播放后再说）。
+          {:else}
+            检测到：{playerSessions
+              .map((s) => `${s.label}${s.playing ? "（正在播放）" : ""}`)
+              .join("、")}
+          {/if}
+        </p>
+        <div class="mt-2 flex flex-wrap items-center gap-2 text-[12px]">
+          <span>歌词偏移</span>
+          <button
+            id="btn-lyric-offset-minus"
+            class="pill text-[12px]"
+            title="歌词比声音早出现时点这个（整体推迟 0.5 秒）"
+            onclick={() => onsavesettings({ lyricOffsetMs: settings.lyricOffsetMs + 500 })}>−0.5s</button
+          >
+          <span id="lyric-offset-value" class="num w-16 text-right">
+            {settings.lyricOffsetMs > 0 ? "+" : ""}{settings.lyricOffsetMs} ms
+          </span>
+          <button
+            id="btn-lyric-offset-plus"
+            class="pill text-[12px]"
+            title="歌词比声音晚出现时点这个（整体提前 0.5 秒）"
+            onclick={() => onsavesettings({ lyricOffsetMs: settings.lyricOffsetMs - 500 })}>+0.5s</button
+          >
+          <button
+            id="btn-lyric-offset-reset"
+            class="pill text-[12px]"
+            onclick={() => onsavesettings({ lyricOffsetMs: 0 })}>归零</button
+          >
+        </div>
+        <label class="mt-2 flex items-center gap-2 text-[12px]">
+          <input
+            id="chk-music-mode"
+            type="checkbox"
+            checked={settings.musicModeAuto}
+            onchange={(e) => onsavesettings({ musicModeAuto: e.currentTarget.checked })}
+          />
+          播放音乐时迷你窗自动切到歌词界面
+        </label>
       </div>
 
       <!-- 歌词与资源回收（用户 2026-12-21 第 5、8 条）。 -->

@@ -123,6 +123,21 @@ export interface ShortcutBinding {
   accelerator: string;
 }
 
+/** 一个 SMTC 媒体会话（与 Rust `media::MediaSessionInfo` 对齐）。 */
+export interface MediaSessionInfo {
+  /** 来源 AUMID，如 `SpotifyAB.SpotifyMusic_...!Spotify`。 */
+  sourceApp: string;
+  /** 面向用户的播放器名（未知时就是 AUMID 截断）。 */
+  label: string;
+  title: string | null;
+  artist: string | null;
+  playing: boolean;
+  /** 是不是系统当前的「正在播放」会话。 */
+  isCurrent: boolean;
+  /** 用户是否指定监控它。 */
+  preferred: boolean;
+}
+
 /** 用户设置（与 Rust `settings::AppSettings` 对齐）。 */
 export interface Settings {
   /** 显示/隐藏悬浮窗的全局快捷键，如 Ctrl+Alt+E。 */
@@ -161,6 +176,12 @@ export interface Settings {
   idleReclaimMinutes: number;
   /** 充满电时弹提示。 */
   chargeAlert: boolean;
+  /** 指定监控的播放器（AUMID）；空串 = 跟随系统当前会话。 */
+  preferredPlayer: string;
+  /** 歌词整体偏移微调（毫秒，正值 = 歌词晚出现），加在 LRC 自带 offset 之上。 */
+  lyricOffsetMs: number;
+  /** 检测到音乐正在播放时，迷你窗自动切到「音乐模式」。 */
+  musicModeAuto: boolean;
 }
 
 /** 一台连过的耳机（与 Rust `settings::KnownDevice` 对齐）。 */

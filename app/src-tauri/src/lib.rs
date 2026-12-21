@@ -119,9 +119,15 @@ pub async fn run_shortcut_action(app: &AppHandle, action: &str) -> Result<(), St
                 .unwrap_or(false);
             commands::set_game_mode(st.clone(), !on).await.map(|_| ())
         }
-        "media-toggle" => crate::media::control("toggle").await,
-        "media-next" => crate::media::control("next").await,
-        "media-prev" => crate::media::control("previous").await,
+        "media-toggle" | "media-next" | "media-prev" => {
+            let action = match action {
+                "media-toggle" => "toggle",
+                "media-next" => "next",
+                _ => "previous",
+            };
+            let preferred = st.settings.lock().await.preferred_player.clone();
+            crate::media::control(action, &preferred).await
+        }
         "shutdown" => commands::shutdown_device(st.clone()).await,
         "toggle-theme" => {
             let mut s = st.settings.lock().await.clone();
@@ -710,6 +716,7 @@ pub fn run() {
             commands::install_update,
             commands::get_codec_status,
             commands::get_media_info,
+            commands::list_media_sessions,
             commands::media_control,
             commands::get_lyrics,
             commands::import_background,

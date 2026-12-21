@@ -42,6 +42,10 @@ export const refreshDeviceInfo = () => invoke<StateDto>("refresh_device_info");
 /** 当前系统媒体会话（Windows SMTC）；没有会话时 available=false。 */
 export const getMediaInfo = () => invoke<import("./types").MediaInfo>("get_media_info");
 
+/** 枚举所有 SMTC 媒体会话（识别当前在用的播放器 / 给设置页列候选）。非 Windows 为空表。 */
+export const listMediaSessions = () =>
+  invoke<import("./types").MediaSessionInfo[]>("list_media_sessions");
+
 /** 当前这首歌的歌词（本地 .lrc，按标题找）。没配目录或没找到都返回空歌词。 */
 export const getLyrics = () => invoke<import("./types").Lyrics>("get_lyrics");
 
