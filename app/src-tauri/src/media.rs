@@ -62,24 +62,24 @@ impl MediaAction {
 pub async fn snapshot() -> MediaInfo {
     #[cfg(windows)]
     {
-        return tokio::task::spawn_blocking(|| {
-            let Ok(rt) = single_thread_runtime() else {
-                return MediaInfo::default();
-            };
-            rt.block_on(async {
-                win::init_com();
-                match win::read().await {
-                    Ok(info) => info,
-                    Err(e) => {
-                        // 没有会话是常态，read() 用 Ok(default) 表示；走到这里才是异常。
-                        eprintln!("[media] 读取系统媒体信息失败：{e}");
-                        MediaInfo::default()
-                    }
+        return match worker::run(|| async {
+            match win::read().await {
+                Ok(info) => Ok(info),
+                Err(e) => {
+                    // 没有会话是常态，read() 用 Ok(default) 表示；走到这里才是异常。
+                    eprintln!("[media] 读取系统媒体信息失败：{e}");
+                    Ok(MediaInfo::default())
                 }
-            })
+            }
         })
         .await
-        .unwrap_or_default();
+        {
+            Ok(info) => info,
+            Err(e) => {
+                eprintln!("[media] {e}");
+                MediaInfo::default()
+            }
+        };
     }
     #[cfg(not(windows))]
     {
@@ -92,20 +92,68 @@ pub async fn control(action: &str) -> Result<(), String> {
     let action = MediaAction::parse(action)?;
     #[cfg(windows)]
     {
-        return tokio::task::spawn_blocking(move || {
-            let rt = single_thread_runtime()?;
-            rt.block_on(async {
-                win::init_com();
-                win::control(action).await
-            })
-        })
-        .await
-        .map_err(|e| format!("媒体控制任务失败：{e}"))?;
+        return worker::run(move || async move { win::control(action).await }).await;
     }
     #[cfg(not(windows))]
     {
         let _ = action;
         Err("当前平台未实现系统媒体控制（仅 Windows 提供 SMTC）".into())
+    }
+}
+
+/// 一条常驻的 SMTC 工作线程。
+///
+/// 旧写法每次读取都 `spawn_blocking` 新建运行时 + `CoInitializeEx`，前端每 3 s 轮询
+/// 一次就等于每 3 s 起一套运行时与 COM apartment，纯属白烧。这里改成一条线程：
+/// 运行时与 COM 初始化只做一次，之后所有 SMTC 调用都排到这条线程上。
+///
+/// WinRT 对象不是 `Send`，所以任务闭包在**工作线程上**创建 future、也只在那条线程上
+/// 轮询与丢弃；跨线程只传 `Send` 的结果值。
+#[cfg(windows)]
+mod worker {
+    use std::sync::OnceLock;
+
+    type Job = Box<dyn FnOnce(&tokio::runtime::Runtime) + Send + 'static>;
+
+    static TX: OnceLock<std::sync::mpsc::Sender<Job>> = OnceLock::new();
+
+    fn sender() -> &'static std::sync::mpsc::Sender<Job> {
+        TX.get_or_init(|| {
+            let (tx, rx) = std::sync::mpsc::channel::<Job>();
+            std::thread::Builder::new()
+                .name("smtc".into())
+                .spawn(move || {
+                    let rt = match super::single_thread_runtime() {
+                        Ok(rt) => rt,
+                        Err(e) => {
+                            eprintln!("[media] 媒体线程启动失败：{e}");
+                            return;
+                        }
+                    };
+                    super::win::init_com();
+                    while let Ok(job) = rx.recv() {
+                        job(&rt);
+                    }
+                })
+                .expect("创建媒体线程失败");
+            tx
+        })
+    }
+
+    pub async fn run<T, F, Fut>(f: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Fut + Send + 'static,
+        Fut: std::future::Future<Output = Result<T, String>> + 'static,
+    {
+        let (otx, orx) = tokio::sync::oneshot::channel();
+        let job: Job = Box::new(move |rt| {
+            let _ = otx.send(rt.block_on(f()));
+        });
+        sender()
+            .send(job)
+            .map_err(|_| "媒体线程已退出（应用正在关闭？）".to_string())?;
+        orx.await.map_err(|_| "媒体任务被取消".to_string())?
     }
 }
 

@@ -5,7 +5,7 @@
 //!
 //! 1. `Engine::scan/connect/disconnect` → 插件 `scan/connect/disconnect`；
 //! 2. `Link::send` 只把待发帧排队（与 Windows 一致），真正收发在 `flush` 里做；
-//! 3. `flush` 一轮里对每条待发帧：写 → 轮询 `drain` 取回包（窗口 2.5 s / `0x49` 4.5 s），
+//! 3. `flush` 一轮里对每条待发帧：写 → 轮询 `drain` 取回包（窗口 2.5 s），
 //!    把回包重组成 `BB` 线帧交给会话解析。
 //!
 //! **未在真机验证过**（开发机 `adb devices` 为空）：编译通过 ≠ 跑通。首次上手机时按
@@ -22,7 +22,6 @@ use serde::{Deserialize, Serialize};
 use tauri_plugin_blebridge::bridge;
 
 const REPLY_WINDOW: Duration = Duration::from_millis(2500);
-const LDAC_SET_WINDOW: Duration = Duration::from_millis(4500);
 const DRAIN_TICK: Duration = Duration::from_millis(60);
 
 /// 扫描结果。字段与 Windows 版一致，前端无需分平台分支。
@@ -246,11 +245,7 @@ pub async fn flush(link: BtleLink, session: &mut edifier_core::Session<BtleLink>
             eprintln!("[android] 待发帧无法解析：{}", hex_upper(&frame));
             continue;
         };
-        let within = if opcode == edifier_core::opcodes::LDAC_STATE_SET {
-            LDAC_SET_WINDOW
-        } else {
-            REPLY_WINDOW
-        };
+        let within = REPLY_WINDOW;
         if let Err(e) = call::<serde_json::Value>(
             "write",
             WriteArgs {

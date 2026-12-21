@@ -2,7 +2,7 @@
 //! 验证「列端点 → 建链 → 首轮查询 → 解帧进快照」在真机上确实成立。
 //!
 //! 用法：`cargo run -q -p edifier-connect-next --bin smoke`
-//! 只读命令（0xD8/0xD0/0xC9/0x48），不改设备状态。
+//! 只读命令（0xD8/0xD0/0xC9/0xC6/0x08），不改设备状态。
 
 use edifier_connect_next_lib::ble;
 
@@ -38,25 +38,12 @@ async fn main() {
     };
     println!("[LINK] dialect={dialect:?} encryption={encryption} model={model:?}");
 
-    // Windows 侧 LDAC 取证（需求 9 的系统面事实）。
-    let stack = edifier_connect_next_lib::audio::ldac_stack(Some(&model), target.mac.as_deref());
-    println!(
-        "[STACK] windows={:?} endpoint={:?}/{:?} driver={:?}/{:?} inbox={} drivers={:?}",
-        stack.windows_build,
-        stack.endpoint_format,
-        stack.endpoint_rate,
-        stack.endpoint_driver_service,
-        stack.endpoint_driver_inf,
-        stack.inbox_a2dp_stack,
-        stack.third_party_drivers
-    );
-
     let mut session = edifier_core::Session::new(link.clone(), dialect, encryption);
     session.initial_queries().expect("下发首轮查询");
     let ok = ble::flush(link.clone(), &mut session).await;
     let updates = session.pump();
-    // 第二轮：能力位到手后补查高清档位/LDAC（需求 9 的真机证据）。
-    session.capability_queries().expect("下发高清/LDAC 查询");
+    // 第二轮：能力位到手后补查设备名/固件/游戏/风噪（需求 9 的真机证据）。
+    session.capability_queries().expect("下发设备信息查询");
     let ok2 = ble::flush(link.clone(), &mut session).await;
     let updates2 = session.pump();
     println!("[FLUSH2] 成功 {ok2} 条，更新事件 {updates2:?}");
@@ -64,7 +51,7 @@ async fn main() {
 
     println!("[FLUSH] 成功 {ok} 条，更新事件 {updates:?}");
     println!("[SNAP] battery={:?} anc_group={:?} anc_level={:?}", snap.battery_percent, snap.anc_group, snap.anc_level);
-    println!("[SNAP] eq={:?} hd={:?} ldac={:?}", snap.eq_level, snap.hd_codec, snap.ldac_mode);
+    println!("[SNAP] eq={:?}", snap.eq_level);
     println!(
         "[INFO] name={:?} firmware={:?}",
         snap.device_name, snap.firmware_version
@@ -76,8 +63,8 @@ async fn main() {
     match &snap.capabilities {
         Some(c) => {
             println!(
-                "[CAPS] nc_group={} eq_group={} tws={} timer_shutdown={} ldac={} lhdc={} in_ear={}",
-                c.nc_group_index, c.eq_group_index, c.is_tws, c.is_support_timer_shutdown, c.is_support_ldac, c.is_support_lhdc, c.is_support_in_ear
+                "[CAPS] nc_group={} eq_group={} tws={} timer_shutdown={} shutdown={} in_ear={}",
+                c.nc_group_index, c.eq_group_index, c.is_tws, c.is_support_timer_shutdown, c.is_support_shutdown, c.is_support_in_ear
             );
             println!(
                 "[CAPS2] game={} wind_noise={} one_to_two={} name={} version={} mac={} rename={:?} tap_group={} headset_state={} scene_dolby={}",

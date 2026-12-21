@@ -100,11 +100,25 @@ pub struct ProductDb {
 }
 
 impl ProductDb {
-    /// 加载内置产品库。
+    /// 加载内置产品库（返回一份拷贝）。
+    ///
+    /// 解析结果常驻进程：产品库是 1.06 MB JSON、345 条记录，而「支持的型号」搜索框
+    /// 每敲一个字就查一次。旧写法每次调用都重新 `from_str` 整个文件，输入一卡一卡。
+    /// 只想读的话用 [`ProductDb::shared`]，连这层拷贝都能省掉。
     pub fn builtin() -> Self {
-        let products: Vec<Product> =
-            serde_json::from_str(PRODUCTS_JSON).expect("内置产品库 JSON 必须可解析");
-        Self { products }
+        Self {
+            products: Self::shared().products.clone(),
+        }
+    }
+
+    /// 只读的全局产品库（进程内只解析一次，不拷贝）。
+    pub fn shared() -> &'static ProductDb {
+        static DB: std::sync::OnceLock<ProductDb> = std::sync::OnceLock::new();
+        DB.get_or_init(|| {
+            let products: Vec<Product> =
+                serde_json::from_str(PRODUCTS_JSON).expect("内置产品库 JSON 必须可解析");
+            ProductDb { products }
+        })
     }
 
     pub fn len(&self) -> usize {

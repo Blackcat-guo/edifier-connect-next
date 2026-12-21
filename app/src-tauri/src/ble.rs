@@ -34,8 +34,6 @@ use serde::Serialize;
 /// 一条命令等回包的上限。真机回包在 100ms 内到达；留 2.5s 是为了容忍
 /// 设备限流后的连接重试（实测错误码 `0x8007277C`）。
 const REPLY_WINDOW: Duration = Duration::from_millis(2500);
-/// LDAC 档位写入的回包窗口（实测需要 >2s，见 flush 内注释）。
-const LDAC_SET_WINDOW: Duration = Duration::from_millis(4500);
 /// 连接时扫 BLE 广播的时长。
 ///
 /// 广播是否出现取决于耳机当前状态（本机实测）：
@@ -92,7 +90,7 @@ impl BtleLink {
         self.mac
     }
 
-    fn take_pending(&self) -> Vec<Vec<u8>> {
+    pub(crate) fn take_pending(&self) -> Vec<Vec<u8>> {
         self.pending.lock().unwrap().drain(..).collect()
     }
 
@@ -249,29 +247,44 @@ fn is_reply_timeout(msg: &str) -> bool {
 /// 返回成功条数；失败带操作码写日志，不静默吞掉。连接级失败会断开链路状态，
 /// 让上层看到「已断开」而不是一直假装在线。
 pub async fn flush(link: BtleLink, session: &mut edifier_core::Session<BtleLink>) -> usize {
+    let frames = link.take_pending();
+    let (replies, ok, _dead) = send_pending(link, frames).await;
+    for wire in replies {
+        session.push_rx(&wire);
+    }
+    ok
+}
+
+/// 全局收发串行锁。
+///
+/// 为什么必须有：命令路径（`flush_now`）与后台泵（`send_pending`）现在都可能发起收发，
+/// 而 BLE 回包没有操作码关联（先到的字节算谁的说不准）。两条并发收发会互相抢回包，
+/// 表现是「点了模式，界面跳到别的档位」或「命令明明生效了却报超时」。
+/// 串行化之后任何时刻只有一条收发在飞，回包归属才是确定的。
+static FLUSH_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// 只做线上收发，不碰会话：把给定帧发出去、把回包按到达顺序收集回来。
+///
+/// 单独拆出来是为了让调用方**不必在持有会话锁的情况下等网络**。
+/// 旧写法把 `flush` 放在会话锁里，一条超时命令（2.5 s）就会把 `get_state`、
+/// 所有按钮点击一起堵在后面——用户看到的就是「点了半天才动」。
+///
+/// 返回 `(回包列表, 成功条数, 是否判死链)`。
+pub async fn send_pending(link: BtleLink, frames: Vec<Vec<u8>>) -> (Vec<Vec<u8>>, usize, bool) {
+    let _serial = FLUSH_GATE.lock().await;
     let mac = link.mac();
+    let mut replies = Vec::new();
     let mut ok = 0;
-    for frame in link.take_pending() {
-        eprintln!(
-            "[flush] 发 {} 字节 {}",
-            frame.len(),
-            frame
-                .iter()
-                .map(|x| format!("{x:02X}"))
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
+    for frame in frames {
+        // 逐字节拼字符串只在调试时才做：正式版每条命令都这样格式化会白烧 CPU。
+        if trace_frames() {
+            eprintln!("[flush] 发 {} 字节 {}", frame.len(), hex(&frame));
+        }
         let Some((opcode, payload)) = split_v1(&frame) else {
             eprintln!("[spp] 待发帧无法解析：{}", hex(&frame));
             continue;
         };
-        // 0x49（LDAC 档位写入）真机回包比其它命令慢：本机实测 2s 窗口会超时，
-        // 4s 才拿到 `BB 02 49 <档位>`。窗口过短会让「明明写成功」看起来像失败。
-        let within = if opcode == edifier_core::opcodes::LDAC_STATE_SET {
-            LDAC_SET_WINDOW
-        } else {
-            REPLY_WINDOW
-        };
+        let within = REPLY_WINDOW;
         let reply = match &*link.mode {
             Mode::Gatt(l) => gatt_roundtrip(l.clone(), frame.clone(), within).await,
             Mode::Spp => {
@@ -283,8 +296,10 @@ pub async fn flush(link: BtleLink, session: &mut edifier_core::Session<BtleLink>
         };
         match reply {
             Ok(wire) => {
-                eprintln!("[flush] 0x{opcode:02X} 回 {} 字节", wire.len());
-                session.push_rx(&wire);
+                if trace_frames() {
+                    eprintln!("[flush] 0x{opcode:02X} 回 {} 字节", wire.len());
+                }
+                replies.push(wire);
                 ok += 1;
             }
             Err(e) => {
@@ -296,17 +311,26 @@ pub async fn flush(link: BtleLink, session: &mut edifier_core::Session<BtleLink>
                 eprintln!("[link] 0x{opcode:02X} 失败：{e}");
                 // 写失败一律判定链路已死，而不是只认几种文案。
                 //
-                // 本机实测（2026-10-23 02:20）：写 `0x49`（LDAC 档位）后耳机重配音频链路，
+                // 本机实测（2026-10-23 02:20）：切音频编码档位后耳机重配音频链路，
                 // 之后每次写都报 `HRESULT(0x80000013)`（该对象已关闭）。旧逻辑只匹配
                 // 「连不上/拒绝/未成功」，这条文案不在其中 → `is_connected()` 恒真 →
                 // 泵循环以为一切正常，既不重建链路也不通知前端，界面就成了「连着但点不动」。
                 // 一条命令一次会话的设计下，一次写失败等于这条会话废了，必须立刻标记断链。
                 link.set_connected(false);
-                break;
+                return (replies, ok, true);
             }
         }
     }
-    ok
+    (replies, ok, false)
+}
+
+/// 是否打印逐帧收发字节。
+///
+/// 默认关：泵循环每 300ms 就可能发命令，正式版逐字节格式化会一直占 CPU。
+/// 排障时设环境变量 `EDC_TRACE=1` 打开，行为与以前一致。
+fn trace_frames() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("EDC_TRACE").is_some_and(|v| !v.is_empty() && v != "0"))
 }
 
 fn hex(bytes: &[u8]) -> String {

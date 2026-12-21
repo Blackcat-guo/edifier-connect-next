@@ -32,7 +32,7 @@ pub struct AppState {
     pub lock_at: Arc<std::sync::Mutex<Option<Instant>>>,
     /// 上次自动重建 BLE 链路的时间（冷却用）。
     ///
-    /// 为什么需要它：写 `0x49`（LDAC 档位）会让耳机重配音频链路，BLE 连接随即失效
+    /// 为什么需要它：写音频编码档位（`0x49`）会让耳机重配音频链路，BLE 连接随即失效
     /// （2026-10-23 02:00 实测：写完 0x49 回包正常，之后所有写入报 0x800704C7 →
     /// 0x80000013）。链路死了必须重建，否则界面看起来「连着」但一条命令都发不出去。
     pub relink_at: Arc<std::sync::Mutex<Option<Instant>>>,
@@ -65,8 +65,11 @@ pub struct StateDto {
     pub firmware_version: Option<String>,
     pub supports_anc: bool,
     pub supports_timer_shutdown: bool,
-    pub supports_ldac: bool,
-    pub supports_lhdc: bool,
+    /// 支持「直接关机」`0xCE`（能力位 `0xD8` 字节 10 bit0）。
+    ///
+    /// 与 `supports_timer_shutdown` 是两件事：定时关机（`0xD1`）能设不等于能立刻关机。
+    /// 倒计时到点发的就是 `0xCE`，所以门控必须用这一位，不能拿定时位顶替。
+    pub supports_shutdown: bool,
     pub supports_in_ear: bool,
     pub supports_wind_noise: bool,
     pub supports_one_to_two: bool,
@@ -84,13 +87,6 @@ pub struct StateDto {
     pub audio_format: Option<String>,
     /// 命中的系统端点友好名，便于用户核对是不是他以为的那只耳机。
     pub audio_device: Option<String>,
-    /// 设备自报的采样率/高清档位文案（协议 `0x91` 回包，如「96 kHz」）。
-    /// 与 `sample_rate_hz` 是两条独立证据：这条来自蓝牙协议，那条来自系统音频端点。
-    pub hd_sample_rate: Option<String>,
-    /// 该机型的高清档位组号（`0x91` 回包自带；仅诊断/排障用）。
-    pub hd_group: Option<u8>,
-    /// LDAC 档位文案（协议 `0x48` 回包，如「最高音质」）。
-    pub ldac_mode: Option<String>,
     /// 客户端倒计时剩余秒数（None = 没有在计时）。
     pub countdown_secs: Option<u32>,
     /// 倒计时文案 mm:ss（前端不再实现一套格式化）。
@@ -175,14 +171,6 @@ fn to_dto(
         sample_rate_hz: audio.as_ref().map(|a| a.sample_rate),
         audio_format: audio.as_ref().map(|a| a.summary()),
         audio_device: audio.map(|a| a.device),
-        // 协议侧只报「档位/编码」维度的采样率，不承诺实际链路速率，文案照实写。
-        hd_sample_rate: snap.hd_codec.and_then(|hd| {
-            hd.ldac
-                .or(hd.lhdc)
-                .map(|rate| rate.label().to_string())
-        }),
-        hd_group: snap.hd_codec.map(|hd| hd.group),
-        ldac_mode: snap.ldac_mode.map(|m| m.label().to_string()),
         countdown_secs: countdown.as_ref().map(|(s, _)| *s),
         countdown_label: countdown.map(|(_, l)| l),
         // 有线端点是独立事实：插着线就有，和蓝牙链路是否活着无关。
@@ -213,8 +201,7 @@ fn to_dto(
         firmware_version: snap.firmware_version.clone(),
         supports_anc: caps.map(|c| c.supports_anc()).unwrap_or(false),
         supports_timer_shutdown: caps.map(|c| c.is_support_timer_shutdown).unwrap_or(false),
-        supports_ldac: caps.map(|c| c.is_support_ldac).unwrap_or(false),
-        supports_lhdc: caps.map(|c| c.is_support_lhdc).unwrap_or(false),
+        supports_shutdown: caps.map(|c| c.is_support_shutdown).unwrap_or(false),
         supports_in_ear: caps.map(|c| c.is_support_in_ear).unwrap_or(false),
         supports_wind_noise: caps.map(|c| c.is_support_wind_noise).unwrap_or(false),
         supports_one_to_two: caps.map(|c| c.is_support_one_to_two).unwrap_or(false),
@@ -277,9 +264,9 @@ pub async fn open_bluetooth_settings() -> Result<(), String> {
 /// 系统侧 A2DP 能力与采样率（Android 有公开 API，Windows 没有）。
 ///
 /// 为什么需要它：协议侧的 `0x91`（HD 编码档）与 `0x48`（LDAC 档）在部分固件上**不回包**
-/// （本机 Windows 真机实测如此）。官方 App 里「设置 → LDAC」显示的采样率来自这两个回包或
-/// 组表档位；Android 侧再叠加系统公开 API（`AudioManager` 的 A2DP 输出端点），就能在没有
-/// 回包时也知道「端点支持哪些采样率、协商出哪些编码」。
+/// （本机 Windows 真机实测如此），应用层已不再自动查询这两条（见 `core/src/session.rs`）。
+/// Android 侧走系统公开 API（`AudioManager` 的 A2DP 输出端点），能在没有回包时也知道
+/// 「端点支持哪些采样率、协商出哪些编码」；Windows 侧没有等价 API，返回 `available=false`。
 ///
 /// ⚠️ 事实边界（对着 `android-36/android.jar` 的 `javap` 输出核对过）：
 /// `BluetoothA2dp` **没有公开的 `getCodecStatus()`**，所以「此刻实际在用哪个编码」拿不到。
@@ -512,7 +499,7 @@ pub async fn connect_impl(
             // 但**插线时 BLE 仍然可用**（2026-10-22 19:04 / 23:30 两次实测：广播
             // CC:14:B0:1E:96:0E「EDIFIER BLE」，GATT 连上后 0xD8/0xCC/0xD0 都有回包）。
             // 所以这时的「连不上」不是「插线导致不能控」，而是「此刻没扫到耳机广播」——
-            // 耳机休眠、正被别的设备占用、或刚写完 LDAC 档位正在重配音频链路都会这样。
+            // 耳机休眠、正被别的设备占用、或刚写完音频编码档位正在重配音频链路都会这样。
             // 文案必须写成可操作的建议，不能再说「拔线才能控」（那是错的）。
             if crate::audio::wired_usb().is_some() {
                 format!(
@@ -546,40 +533,26 @@ pub async fn connect_impl(
     *state.mac.lock().await = mac.clone();
 
     // 先把首轮回包（含 0xD8）解析进快照，否则下面读到的 `capabilities` 还是 None，
-    // 会误判成「该机型不支持 LDAC」而跳过预设（曾经就是这样，日志里表现为
-    // `[preset] 该机型未声明支持 LDAC，跳过预设档位 2`，但设备其实是支持的）。
+    // ANC 组号/音效组号都会是空，预设会被误判成「该机型不支持」而跳过。
     session_pump_first(&mut guard);
 
-    // 需求 5：连上就套用音效预设。ANC 档位要等 0xD8 回包拿到组号，
-    // 由后台泵的锁定逻辑补发（见 lib.rs），这里不猜组号。
+    // 需求 5：连上就套用音效预设。
+    // 档位要按**设备自报的音效组号**校验：不同组的档位语义不同（组 1 只有
+    // 经典/流行/古典/摇滚 四档），不校验就会把越界档位发给设备、静默无效。
     let preset = state.preset.lock().await.clone();
     if let (Some(eq), Some(s)) = (preset.want_eq(), guard.as_mut()) {
-        if let Err(e) = s.execute(&commands::eq_set(eq)) {
-            eprintln!("[preset] 下发音效预设失败：{e}");
-        }
-    }
-
-    // 需求「windows 要适配使用 LDAC 音质」：连上就把耳机侧 LDAC 档位恢复成预设值，
-    // 免得每次重连掉回默认、用户还得手点一次。
-    // 只在设备自己声明支持 LDAC 时才发（不发它不认识的帧，见 §7.12 的项目约定）。
-    if let (Some(mode), Some(s)) = (preset.want_ldac(), guard.as_mut()) {
-        let supports = s
+        let group = s
             .snapshot()
             .capabilities
             .as_ref()
-            .map(|c| c.is_support_ldac)
-            .unwrap_or(false);
-        match (supports, edifier_core::commands::LdacMode::parse(mode)) {
-            (true, Some(parsed)) => match s.execute(&edifier_core::commands::ldac_set(parsed)) {
-                Ok(()) => {
-                    // 这条命令的回包窗口比普通命令长（ble.rs 的 LDAC_SET_WINDOW = 4.5s）。
-                    let link = s.link_mut().clone();
-                    crate::ble::flush(link, s).await;
-                }
-                Err(e) => eprintln!("[preset] 下发 LDAC 档位失败：{e}"),
-            },
-            (false, _) => eprintln!("[preset] 该机型未声明支持 LDAC，跳过预设档位 {mode}"),
-            (true, None) => eprintln!("[preset] LDAC 档位非法：{mode}"),
+            .map(|c| c.eq_group_index)
+            .unwrap_or(0);
+        if group == 0 {
+            eprintln!("[preset] 还没读到音效组号，跳过音效预设 {eq}");
+        } else if edifier_core::tables::eq_name(group, eq).is_none() {
+            eprintln!("[preset] 音效组 {group} 没有档位 {eq}（官方档位表里查不到），未下发");
+        } else if let Err(e) = s.execute(&commands::eq_set(eq)) {
+            eprintln!("[preset] 下发音效预设失败：{e}");
         }
     }
 
@@ -627,7 +600,7 @@ pub async fn connect_impl(
     }
 
     // 能力位已在上面 `session_pump_first` 消费掉，后台泵**看不到**那次 Capabilities 更新
-    // （`updates.contains(Capabilities)` 永远为假）。所以设备信息/游戏状态/HD/LDAC 的补查
+    // （`updates.contains(Capabilities)` 永远为假）。所以设备信息/游戏状态的补查
     // 必须在这里显式排队：漏掉这一步的现场表现就是「连上了但设备名/固件版本/游戏模式一直是空」。
     // 这里只排队不 flush：连接返回后再由后台泵逐条发出，避免把连接时长再拉长几秒。
     {
@@ -684,9 +657,15 @@ pub async fn connect_impl(
 pub async fn disconnect_device(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let mut guard = state.session.lock().await;
     *guard = None;
+    // 倒计时必须一起清掉：后台泵的到期检查在 `if let Some(session)` 里，
+    // 断开时不清就会「静默过期」，等下次连上第一条 tick 立刻发 0xCE 把耳机断掉。
+    let cancelled = state.countdown.lock().await.take().is_some();
     let addr = state.address.lock().await.take();
     if let Some(addr) = addr {
         state.engine.disconnect(&addr).await;
+    }
+    if cancelled {
+        app.emit("countdown-cancelled", ()).ok();
     }
     app.emit("state-changed", ()).ok();
     Ok(())
@@ -727,7 +706,7 @@ pub async fn refresh_state(state: State<'_, AppState>) -> Result<(), String> {
         return Err("尚未连接设备".into());
     };
     s.initial_queries().map_err(|e| e.to_string())?;
-    // 高清档位/LDAC 依赖能力位，能力位可能已在快照里（刷新时不必等新回包）。
+    // 游戏/风噪/入耳/双设备这些补查依赖能力位，能力位可能已在快照里（刷新时不必等新回包）。
     s.capability_queries().map_err(|e| e.to_string())
 }
 
@@ -736,6 +715,40 @@ fn session_pump_first(guard: &mut Option<Session<crate::ble::BtleLink>>) {
     if let Some(s) = guard.as_mut() {
         s.pump();
     }
+}
+
+/// 立刻把待发帧送出去、把回包解析进快照，返回成功收到回包的条数。
+///
+/// 为什么需要它：`s.execute()` 只是把帧排进队列，真正发送要等后台泵下一拍
+/// （300 ms）+ 一个回包窗口。用户点「降噪」后前端立刻 `sync()`，读到的是**改之前**
+/// 的档位，界面看着像没反应；再等一次 `state-changed` 才跳过去，体感就是「切模式慢」。
+/// 写命令自己走一遍收发，界面拿到的就是设备确认后的值。
+///
+/// 与后台泵一样松锁做 I/O：不重复「持锁等网络」那个把 `get_state` 一起堵住的老毛病。
+async fn flush_now(state: &AppState) -> usize {
+    let drained = {
+        let mut guard = state.session.lock().await;
+        guard.as_mut().map(|s| {
+            let link = s.link_mut().clone();
+            let frames = link.take_pending();
+            (link, frames)
+        })
+    };
+    let Some((link, frames)) = drained else {
+        return 0;
+    };
+    if frames.is_empty() {
+        return 0;
+    }
+    let (replies, ok, _dead) = crate::ble::send_pending(link, frames).await;
+    let mut guard = state.session.lock().await;
+    if let Some(s) = guard.as_mut() {
+        for wire in replies {
+            s.push_rx(&wire);
+        }
+        s.pump();
+    }
+    ok
 }
 
 /// 用当前会话快照构造前端 DTO（写操作后立刻回给界面用）。
@@ -757,17 +770,22 @@ async fn dto_now(state: &AppState, s: &mut Session<crate::ble::BtleLink>) -> Sta
 /// 只按能力位发查询，不碰任何设置类命令；用于「设备信息 → 刷新」按钮。
 #[tauri::command]
 pub async fn refresh_device_info(state: State<'_, AppState>) -> Result<StateDto, String> {
+    {
+        let mut guard = state.session.lock().await;
+        let Some(s) = guard.as_mut() else {
+            return Err("尚未连接设备".into());
+        };
+        s.capability_queries().map_err(|e| e.to_string())?;
+    }
+    // 松锁再收发：这条查询要等好几个回包窗口，持锁等会把界面其它调用一起堵住。
+    let ok = flush_now(&state).await;
+    if ok == 0 {
+        return Err("设备信息查询没有发出或没有回包：链路可能已断开，应用会自动重连".into());
+    }
     let mut guard = state.session.lock().await;
     let Some(s) = guard.as_mut() else {
         return Err("尚未连接设备".into());
     };
-    s.capability_queries().map_err(|e| e.to_string())?;
-    let link = s.link_mut().clone();
-    let ok = crate::ble::flush(link, s).await;
-    s.pump();
-    if ok == 0 {
-        return Err("设备信息查询没有发出或没有回包：链路可能已断开，应用会自动重连".into());
-    }
     Ok(dto_now(&state, s).await)
 }
 
@@ -803,12 +821,14 @@ pub async fn set_game_mode(state: State<'_, AppState>, on: bool) -> Result<State
     }
     s.execute(&commands::game_set(u8::from(on), None))
         .map_err(|e| e.to_string())?;
-    let link = s.link_mut().clone();
-    let ok = crate::ble::flush(link, s).await;
-    s.pump();
-    if ok == 0 {
+    drop(guard);
+    if flush_now(&state).await == 0 {
         return Err("游戏模式命令没有发出或没有回包：链路可能已断开，应用会自动重连".into());
     }
+    let mut guard = state.session.lock().await;
+    let Some(s) = guard.as_mut() else {
+        return Err("尚未连接设备".into());
+    };
     Ok(dto_now(&state, s).await)
 }
 
@@ -829,44 +849,21 @@ pub async fn set_wind_noise(state: State<'_, AppState>, on: bool) -> Result<Stat
     }
     s.execute(&commands::wind_noise_set(on))
         .map_err(|e| e.to_string())?;
-    let link = s.link_mut().clone();
-    let ok = crate::ble::flush(link, s).await;
-    s.pump();
-    if ok == 0 {
+    drop(guard);
+    if flush_now(&state).await == 0 {
         return Err("风噪命令没有发出或没有回包：链路可能已断开，应用会自动重连".into());
     }
-    Ok(dto_now(&state, s).await)
-}
-
-/// 切换 LDAC 档位（`0x49`，载荷 `[0=关,1=标准,2=最高]`）。
-///
-/// 依据 `CommandPayloadManager.java:1070` 与 `bean/LdacModeType.java`。
-/// 设备不支持 LDAC 时直接报错，而不是发一条它不认识的帧。
-#[tauri::command]
-pub async fn set_ldac_mode(state: State<'_, AppState>, mode: u8) -> Result<(), String> {
     let mut guard = state.session.lock().await;
     let Some(s) = guard.as_mut() else {
         return Err("尚未连接设备".into());
     };
-    let supports = s
-        .snapshot()
-        .capabilities
-        .as_ref()
-        .map(|c| c.is_support_ldac)
-        .unwrap_or(false);
-    if !supports {
-        return Err("该机型未声明支持 LDAC".into());
-    }
-    let parsed = edifier_core::commands::LdacMode::parse(mode)
-        .ok_or_else(|| "LDAC 档位只能是 0/1/2".to_string())?;
-    s.execute(&edifier_core::commands::ldac_set(parsed))
-        .map_err(|e| e.to_string())
+    Ok(dto_now(&state, s).await)
 }
 
-/// 打开 Windows「声音设置」，供用户装完第三方 A2DP 驱动后核对端点。
+/// 打开 Windows「声音设置」，便于核对当前音频端点与格式。
 ///
-/// 为什么要有它：Windows 不可能由本应用直接切到 LDAC（系统栈只认 SBC/AAC），
-/// 唯一可行路径是第三方驱动；这里给出落点，不替用户改注册表、不静默失败。
+/// Windows 的 A2DP 编码由系统驱动决定，应用无法更改；这里只给出系统落点，
+/// 不替用户改注册表、不静默失败。
 #[tauri::command]
 pub fn open_sound_settings() -> Result<(), String> {
     #[cfg(windows)]
@@ -881,27 +878,6 @@ pub fn open_sound_settings() -> Result<(), String> {
     {
         Err("当前平台未实现：仅 Windows 提供声音设置入口".into())
     }
-}
-
-/// 调整高清音频档位（采样率/码率档，`0x92`）。
-///
-/// 依据 `CommandPayloadManager.java:3503-3564`：载荷形状由组号决定，
-/// 两侧都有的组要求同时给 LDAC 与 LHDC 的值，所以这里按快照里的组号形状拼。
-/// 没有组号（还没收到 `0x91` 回包）时报错——不猜组号。
-#[tauri::command]
-pub async fn set_hd_level(state: State<'_, AppState>, ldac: Option<u8>, lhdc: Option<u8>) -> Result<(), String> {
-    let mut guard = state.session.lock().await;
-    let Some(s) = guard.as_mut() else {
-        return Err("尚未连接设备".into());
-    };
-    let group = s
-        .snapshot()
-        .hd_codec
-        .map(|hd| hd.group)
-        .ok_or_else(|| "还没读到该机型的高清档位组号，请先刷新".to_string())?;
-    let cmd = edifier_core::commands::hd_codec_set(group, ldac, lhdc)
-        .ok_or_else(|| format!("组 {group} 的档位形状不支持这个组合"))?;
-    s.execute(&cmd).map_err(|e| e.to_string())
 }
 
 /// 设置 ANC 档位。组号取自已读到能力位（组表决定档位语义）。
@@ -937,7 +913,13 @@ pub async fn set_anc_level(
         (false, None) => None,
     };
     let cmd = commands::anc_set(s.dialect(), group, level, progress);
-    s.execute(&cmd).map_err(|e| e.to_string())
+    s.execute(&cmd).map_err(|e| e.to_string())?;
+    drop(guard);
+    // 立刻走一轮收发：前端拿到的是设备确认后的档位，不必等后台泵下一拍。
+    if flush_now(&state).await == 0 {
+        eprintln!("[anc] 档位 {level} 已排队但没有回包（链路可能正忙）");
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -963,18 +945,43 @@ pub async fn set_eq_level(state: State<'_, AppState>, level: u8) -> Result<(), S
             .join(" / ");
         return Err(format!("该机型的音效组 {group} 没有档位 {level}，可选：{names}"));
     }
-    s.execute(&commands::eq_set(level)).map_err(|e| e.to_string())
+    s.execute(&commands::eq_set(level)).map_err(|e| e.to_string())?;
+    drop(guard);
+    if flush_now(&state).await == 0 {
+        eprintln!("[eq] 档位 {level} 已排队但没有回包（链路可能正忙）");
+    }
+    Ok(())
 }
 
-/// 定时关机。单位未确证（文档 §9），先按「分钟」下发。
+/// 定时关机（设备侧 `0xD1`）。单位未确证（文档 §9），先按「分钟」下发。
+///
+/// 必须先看能力位：`supports_timer_shutdown` 为 false 的机型发这条只会静默无效，
+/// 用户点完按钮看不到任何变化——按项目约定「静默 no-op 是缺陷」，这里直接报错。
 #[tauri::command]
 pub async fn set_time_off(state: State<'_, AppState>, minutes: u16) -> Result<(), String> {
+    if minutes == 0 {
+        return Err("定时关机分钟数必须大于 0".into());
+    }
     let mut guard = state.session.lock().await;
     let Some(s) = guard.as_mut() else {
         return Err("尚未连接设备".into());
     };
+    let supports = s
+        .snapshot()
+        .capabilities
+        .as_ref()
+        .map(|c| c.is_support_timer_shutdown)
+        .unwrap_or(false);
+    if !supports {
+        return Err("该机型未声明支持定时关机（0xD8 能力位 timer_shutdown=false），未发送命令".into());
+    }
     s.execute(&commands::time_off_set(minutes))
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    drop(guard);
+    // 发出后立刻冲一轮并读快照：不这样做界面要等到下一次后台泵才看到新值，
+    // 用户会以为「点了没反应」又点一次。
+    let _ = flush_now(&state).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -984,7 +991,10 @@ pub async fn cancel_time_off(state: State<'_, AppState>) -> Result<(), String> {
         return Err("尚未连接设备".into());
     };
     s.execute(&commands::time_off_cancel())
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    drop(guard);
+    let _ = flush_now(&state).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -1000,7 +1010,12 @@ pub async fn set_in_ear(state: State<'_, AppState>, on: bool) -> Result<(), Stri
         return Err("该机型未声明支持入耳检测（0xD8 能力位 in_ear=false），未发送命令".into());
     }
     s.execute(&commands::in_ear_set(0, u8::from(on)))
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    drop(guard);
+    if flush_now(&state).await == 0 {
+        eprintln!("[in-ear] 已排队但没有回包（链路可能正忙）");
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -1025,17 +1040,38 @@ pub async fn set_one_to_two(state: State<'_, AppState>, on: bool) -> Result<(), 
         eprintln!("[one-to-two] 开启请求：能力位已声明支持，下发 0x7D");
     }
     s.execute(&commands::one_to_two_set(None, u8::from(on)))
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+    drop(guard);
+    if flush_now(&state).await == 0 {
+        eprintln!("[one-to-two] 已排队但没有回包（链路可能正忙）");
+    }
+    Ok(())
 }
 
 /// 软关机（发完设备会断开）。
+///
+/// 门控用 `is_support_shutdown`（`0xD8` 字节 10 bit0），不是 `is_support_timer_shutdown`：
+/// 「能设定时」不等于「能立刻关」。不支持时拒发，避免按钮点下去什么都不发生。
 #[tauri::command]
 pub async fn shutdown_device(state: State<'_, AppState>) -> Result<(), String> {
     let mut guard = state.session.lock().await;
     let Some(s) = guard.as_mut() else {
         return Err("尚未连接设备".into());
     };
-    s.execute(&commands::shutdown()).map_err(|e| e.to_string())
+    let supports = s
+        .snapshot()
+        .capabilities
+        .as_ref()
+        .map(|c| c.is_support_shutdown)
+        .unwrap_or(false);
+    if !supports {
+        return Err("该机型未声明支持直接关机（0xD8 字节 10 bit0=false），未发送命令".into());
+    }
+    s.execute(&commands::shutdown()).map_err(|e| e.to_string())?;
+    drop(guard);
+    // 关机命令发完设备就断，回包可能收不到；这里只是把帧推出去，失败不报错。
+    let _ = flush_now(&state).await;
+    Ok(())
 }
 
 /// 悬浮窗（迷你模式）与屏幕右边缘、任务栏上沿之间留的空白（逻辑像素）。
@@ -1224,8 +1260,8 @@ pub struct ModelInfo {
 
 #[tauri::command]
 pub async fn list_supported_models(query: Option<String>) -> Result<Vec<ModelInfo>, String> {
-    // 产品库是编译期内置的常量表（core ProductDb::builtin），不需要 Engine 实例。
-    let db = edifier_core::product::ProductDb::builtin();
+    // 产品库是编译期内置的常量表（core ProductDb::shared，进程内只解析一次）。
+    let db = edifier_core::product::ProductDb::shared();
     let needle = query.unwrap_or_default().trim().to_lowercase();
     let mut out = Vec::new();
     for p in db.all() {
@@ -1263,7 +1299,8 @@ pub async fn set_settings(
     let old = state.settings.lock().await.clone();
     crate::settings::save(&state.config_dir, &settings)?;
 
-    if settings.floating_shortcut != old.floating_shortcut {
+    let shortcut_changed = settings.floating_shortcut != old.floating_shortcut;
+    if shortcut_changed {
         if let Err(e) = crate::register_floating_shortcut(&app, &settings.floating_shortcut) {
             let rollback = crate::register_floating_shortcut(&app, &old.floating_shortcut);
             crate::settings::save(&state.config_dir, &old).ok();
@@ -1276,10 +1313,19 @@ pub async fn set_settings(
 
     // 开机自启（需求 2）：只在用户改了开关时才动注册表。
     // 失败要回滚，理由同快捷键：不能出现「界面显示开了、实际没开」。
+    //
+    // 回滚必须**连快捷键一起退**：前面可能已经把新快捷键注册上去了，
+    // 只回滚磁盘会留下「界面显示旧键、实际按新键才响应」的反向谎报。
     if settings.launch_at_startup != old.launch_at_startup {
         if let Err(e) = crate::autostart::apply(settings.launch_at_startup) {
             crate::settings::save(&state.config_dir, &old).ok();
-            return Err(format!("{e}（设置未改动）"));
+            let mut note = String::new();
+            if shortcut_changed {
+                if let Err(r) = crate::register_floating_shortcut(&app, &old.floating_shortcut) {
+                    note = format!("；快捷键也没能退回 {}：{r}", old.floating_shortcut);
+                }
+            }
+            return Err(format!("{e}（设置未改动{note}）"));
         }
     }
 
@@ -1344,17 +1390,6 @@ pub async fn cancel_countdown(app: AppHandle, state: State<'_, AppState>) -> Res
     }
     app.emit("state-changed", ()).ok();
     Ok(())
-}
-
-/// Windows 侧「LDAC 能不能真的用」的取证（见 `audio::LdacStack` 的诚实边界说明）。
-///
-/// 前端用它显示三段事实：Windows 版本、有没有第三方蓝牙音频驱动、系统端点的格式。
-/// 不返回「已启用 LDAC」这种结论——那需要驱动自己回报，Windows 不通过公开 API 暴露。
-#[tauri::command]
-pub async fn get_ldac_stack(state: State<'_, AppState>) -> Result<crate::audio::LdacStack, String> {
-    let model = state.model.lock().await.clone();
-    let mac = state.mac.lock().await.clone();
-    Ok(crate::audio::ldac_stack(model.as_deref(), mac.as_deref()))
 }
 
 /// 检查新版本（需求 14）。未配置升级源时返回 `null`，不当作错误。

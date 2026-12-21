@@ -23,11 +23,8 @@
     onmediacontrol,
     onsetanc,
     onseteq,
-    onsetldac,
-  onrefreshstack,
   onopensettings,
   onopenbluetooth,
-  stack,
   codec,
     onsettimer,
   onsetcountdown,
@@ -86,14 +83,9 @@
     launchAtStartup: boolean;
     onautostart: (enabled: boolean) => void;
     onseteq: (level: number) => void;
-    onsetldac: (mode: number) => void;
-  /// 重新读 Windows 侧音频栈事实（装完第三方驱动后用它复核）。
-  onrefreshstack: () => void;
   /// 打开系统声音设置（第三方 A2DP 驱动的核对入口）。
   onopensettings: () => void;
   onopenbluetooth: () => void;
-  /// Windows 侧 LDAC 取证（可为 null：还没取到）。
-  stack: import("../lib/types").LdacStack | null;
   /**
    * 系统侧 A2DP 能力（Android 真值 / Windows 恒 available=false）。
    * Android 上「采样率」以它为准：协议侧的 0x91/0x48 在部分固件不回包。
@@ -204,8 +196,34 @@
   );
 
   let timerInput = $state(30);
-// 倒计时输入的默认值：30 分钟，与「定时关机」卡片一致。
-let countdownInput = $state(30);
+  // 倒计时输入的默认值：30 分钟，与「定时关机」卡片一致。
+  let countdownInput = $state(30);
+
+  // 倒计时显示不能只等后端推送：后端只在有设备更新时发新快照，
+  // 耳机安静的时候（没在播歌、没人按键）`countdownLabel` 会一直停在旧值。
+  // 这里把「最近一次收到的剩余秒数」当锚点，本地每秒往后推算，只影响显示。
+  let countdownAnchor = $state<{ base: number; at: number } | null>(null);
+  $effect(() => {
+    const s = snap.countdownSecs;
+    countdownAnchor = s === null || s === undefined ? null : { base: s, at: Date.now() };
+  });
+
+  let clockTick = $state(0);
+  $effect(() => {
+    if (!countdownAnchor) return;
+    const id = setInterval(() => (clockTick += 1), 1000);
+    return () => clearInterval(id);
+  });
+
+  const countdownLeft = $derived.by(() => {
+    void clockTick;
+    if (!countdownAnchor) return null;
+    const elapsed = Math.floor((Date.now() - countdownAnchor.at) / 1000);
+    const left = Math.max(0, countdownAnchor.base - elapsed);
+    const mm = String(Math.floor(left / 60)).padStart(2, "0");
+    const ss = String(left % 60).padStart(2, "0");
+    return `${mm}:${ss}`;
+  });
 
   // 设置项直接读 props、改动即保存：设置页没有「取消」语义，改了就落盘更符合预期。
   const saveShortcut = (v: string) => onsavesettings({ floatingShortcut: v.trim() });
@@ -616,22 +634,6 @@ let countdownInput = $state(30);
             disabled={!preset.enabled || preset.ancLevel === null}
             onchange={(e) => onsavepreset({ ...preset, lockAnc: e.currentTarget.checked })}
           />
-        <div class="mt-3">
-          <div class="label text-[11px] text-[var(--text-dim)]">LDAC 档位（连上后自动套用）</div>
-          <div class="mt-1 flex flex-wrap gap-2">
-            {#each [{ v: null, t: "不改变" }, { v: 2, t: "最高音质" }, { v: 1, t: "标准音质" }, { v: 0, t: "关闭" }] as opt (String(opt.v))}
-              <button
-                class="pill"
-                class:active={preset.ldacMode === opt.v}
-                disabled={!preset.enabled}
-                onclick={() => onsavepreset({ ...preset, ldacMode: opt.v })}
-              >{opt.t}</button>
-            {/each}
-          </div>
-          <p class="mt-1 text-[11px] text-[var(--text-dim)]">
-            只改耳机侧档位。Windows 侧能不能真走 LDAC 由系统 A2DP 驱动决定，见下方「解码与采样率」。
-          </p>
-        </div>
           锁定降噪档位（在耳机上切走会自动改回）
         </label>
         <p class="hidden-noise mt-2">
@@ -639,7 +641,8 @@ let countdownInput = $state(30);
         </p>
       </section>
 
-      <!-- 定时关机 -->      <section class="card mb-4 px-5 py-4 sm:px-6 sm:py-5">
+      <!-- 定时关机 -->
+      <section class="card mb-4 px-5 py-4 sm:px-6 sm:py-5">
         <div class="mb-2 flex items-center justify-between">
           <h2 class="section-title text-[15px] font-semibold tracking-[-0.01em]">定时关机</h2>
           <span class="text-[12px] text-[var(--text-dim)]">
@@ -655,10 +658,20 @@ let countdownInput = $state(30);
             bind:value={timerInput}
             aria-label="定时关机分钟数"
           />
-          <button class="btn" onclick={() => onsettimer(timerInput)} disabled={busy}>设置</button>
-          <button class="btn" onclick={oncanceltimer} disabled={busy || snap.timeOffMinutes === null}>取消</button>
+          <button class="btn" onclick={() => onsettimer(timerInput)} disabled={busy || !snap.supportsTimerShutdown}>
+            设置
+          </button>
+          <button
+            class="btn"
+            onclick={oncanceltimer}
+            disabled={busy || !snap.supportsTimerShutdown || snap.timeOffMinutes === null}
+          >
+            取消
+          </button>
           {#if !snap.supportsTimerShutdown}
-            <span class="text-[11px] text-[var(--warn)]">该型号未报告支持定时关机</span>
+            <span class="text-[11px] text-[var(--warn)]">
+              该型号未报告支持定时关机（能力位 timer_shutdown=false），按钮已禁用
+            </span>
           {/if}
         </div>
       </section>
@@ -668,7 +681,7 @@ let countdownInput = $state(30);
         <div class="mb-2 flex items-center justify-between">
           <h2 class="section-title text-[15px] font-semibold tracking-[-0.01em]">倒计时关机</h2>
           <span class="text-[12px] text-[var(--text-dim)]">
-            {snap.countdownLabel === null ? "未在计时" : `剩余 ${snap.countdownLabel}`}
+            {countdownLeft === null ? "未在计时" : `剩余 ${countdownLeft}`}
           </span>
         </div>
         <div class="flex flex-wrap items-center gap-2">
@@ -680,14 +693,22 @@ let countdownInput = $state(30);
             bind:value={countdownInput}
             aria-label="倒计时分钟数"
           />
-          <button id="btn-countdown" class="btn" onclick={() => onsetcountdown(countdownInput)} disabled={busy || !snap.connected}>
+          <button id="btn-countdown" class="btn" onclick={() => onsetcountdown(countdownInput)} disabled={busy || !snap.connected || !snap.supportsShutdown}>
             开始倒计时
           </button>
           <button class="btn" onclick={oncancelcountdown} disabled={busy || snap.countdownSecs === null}>取消</button>
         </div>
-        <p class="hidden-noise mt-2">
-          由本机计时，到点发软关机命令（0xCE）。设备自带的定时关单位未确证，所以这条走客户端实现。
-        </p>
+        {#if !snap.supportsShutdown}
+          <!-- 到点要发 0xCE，而 0xCE 的开关是 is_support_shutdown（字节 10 bit0），
+               不是定时关机位。没有这一位就只会清计时、关不了机，所以先禁用。 -->
+          <p class="mt-2 text-[11px] text-[var(--warn)]">
+            该型号未声明支持直接关机（0xD8 字节 10 bit0=false），到点只能清计时、关不了机，按钮已禁用。
+          </p>
+        {:else}
+          <p class="hidden-noise mt-2">
+            由本机计时，到点发软关机命令（0xCE）。设备自带的定时关单位未确证，所以这条走客户端实现。
+          </p>
+        {/if}
       </section>
 
       <!-- 开关 -->
@@ -728,7 +749,9 @@ let countdownInput = $state(30);
         </div>
       </section>
 
-      <!-- 解码器与采样率（协议侧 0x91/0x48 + Windows 端点交叉核对） -->
+      <!-- 解码与采样率：只报系统音频端点的事实。
+           协议侧 0x91/0x48 已不再查询（Windows 无法改变系统编码，读了也没有消费方），
+           所以这里不出现「耳机自报档位」。 -->
       <section class="card mb-4 px-5 py-4 sm:px-6 sm:py-5">
         <h2 class="section-title mb-3 text-[15px] font-semibold tracking-[-0.01em]">解码与采样率</h2>
         {#if snap.wiredUsb}
@@ -743,46 +766,40 @@ let countdownInput = $state(30);
             </div>
           </div>
         {/if}
-        <div class="flex gap-3 text-[12px] text-[var(--text-dim)]">
-          <span class:!text-[var(--ok)]={snap.supportsLdac}>LDAC {snap.supportsLdac ? "支持" : "不支持"}</span>
-          <span class:!text-[var(--ok)]={snap.supportsLhdc}>LHDC {snap.supportsLhdc ? "支持" : "不支持"}</span>
-          {#if snap.hdGroup !== null}
-            <span>档位组 {snap.hdGroup}</span>
-          {/if}
-        </div>
-        <div class="mt-3 grid grid-cols-2 gap-3">
-          <div class="rounded-lg border border-[var(--line)] px-3 py-2">
-            <div class="text-[11px] text-[var(--text-dim)]">耳机自报档位（0x91）</div>
-            <div class="num mt-1 text-sm font-bold">{snap.hdSampleRate ?? "未读到"}</div>
-          </div>
-          <div class="rounded-lg border border-[var(--line)] px-3 py-2">
+        <div class="grid grid-cols-2 gap-3">
+          <div class="info-tile">
             <div class="text-[11px] text-[var(--text-dim)]">
               {#if isAndroid}
                 系统 A2DP 端点（Android）
               {:else}
-                Windows 端点格式
+                Windows 音频端点
               {/if}
             </div>
-            <div class="mt-1 text-sm">
+            <div class="mt-1 truncate text-sm">
               {#if isAndroid}
                 {codec?.endpoint || "未读到端点名"}
               {:else}
-                {snap.audioFormat ?? "未读到"}
+                {snap.audioDevice ?? "未读到端点名"}
               {/if}
             </div>
             {#if isAndroid && codec && codec.sampleRates.length > 0}
               <div class="text-[11px] text-[var(--text-dim)]">
                 支持 {codec.sampleRates.map((r) => `${r / 1000} kHz`).join(" / ")}
               </div>
-            {:else if snap.sampleRateHz !== null}
-              <div class="text-[11px] text-[var(--text-dim)]">{snap.sampleRateHz} Hz</div>
             {/if}
+          </div>
+          <div class="info-tile">
+            <div class="text-[11px] text-[var(--text-dim)]">采样率 / 格式</div>
+            <div class="num mt-1 text-sm font-semibold">
+              {snap.sampleRateHz !== null ? `${snap.sampleRateHz / 1000} kHz` : "未读到"}
+            </div>
+            <div class="truncate text-[11px] text-[var(--text-dim)]">{snap.audioFormat ?? "—"}</div>
           </div>
         </div>
         <!-- 系统 A2DP 编码清单是 Android 专属（读 BluetoothCodecStatus）；
              Windows 不公开这套 API，所以整块都不在 Windows 上出现。 -->
         {#if isAndroid && codec?.available}
-          <div class="mt-3 rounded-lg border border-[var(--line)] px-3 py-2">
+          <div class="mt-3 rounded-xl border border-[var(--line)] bg-[var(--fill)] px-3 py-2">
             <div class="text-[11px] text-[var(--text-dim)]">系统协商出的可用编码</div>
             <div class="mt-1 text-sm">
               {codec.supportedCodecs.length > 0 ? codec.supportedCodecs.join(" · ") : "系统未报告"}
@@ -795,84 +812,33 @@ let countdownInput = $state(30);
             <p class="mt-1 text-[11px] text-[var(--text-dim)]">{codec.note}</p>
           </div>
         {/if}
-        {#if snap.supportsLdac}
-          <div class="mt-3">
-            <div class="text-[11px] text-[var(--text-dim)]">
-              LDAC 档位{snap.ldacMode ? `（当前：${snap.ldacMode}）` : ""}
-            </div>
-            <div class="mt-1 flex gap-2">
-              {#each [{ v: 1, t: "标准音质" }, { v: 2, t: "最高音质" }, { v: 0, t: "关闭" }] as opt (opt.v)}
-                <button class="pill" disabled={busy} onclick={() => onsetldac(opt.v)}>{opt.t}</button>
-              {/each}
-            </div>
-            <div class="mt-3 rounded-lg border border-[var(--line)] px-3 py-2">
-              <div class="text-[11px] text-[var(--text-dim)]">Windows 侧（决定实际传输编码）</div>
-              <ul class="mt-1 list-inside list-disc text-[12px]">
-                <li>系统版本：{stack?.windowsBuild ?? "未读到"}</li>
-                <li>
-                  A2DP 驱动：{stack?.endpointDriverService ?? "未读到"}
-                  {#if stack?.endpointDriverInf}<span class="text-[var(--text-dim)]">（{stack.endpointDriverInf}）</span>{/if}
-                </li>
-                <li>
-                  第三方蓝牙音频驱动：
-                  {#if stack && stack.thirdPartyDrivers.length > 0}
-                    {stack.thirdPartyDrivers.join("、")}
-                  {:else}
-                    未检测到
-                  {/if}
-                </li>
-                <li>A2DP 端点格式：{stack?.endpointFormat ?? snap.audioFormat ?? "未读到"}</li>
-              </ul>
-              <div class="mt-2 flex gap-2">
-                <button class="pill" onclick={onrefreshstack}>重新检测</button>
-                <button class="pill" onclick={onopensettings}>打开声音设置</button>
-                <button class="pill" onclick={onopenbluetooth}>打开蓝牙设置</button>
-              </div>
-              {#if snap.supportsLdac && snap.ldacMode && snap.ldacMode !== "关闭"}
-                {#if snap.sampleRateHz !== null && snap.sampleRateHz < 96000}
-                  <p class="mt-2 text-[12px] text-[var(--warn)]">
-                    耳机侧已设为「{snap.ldacMode}」，但系统端点只有 {snap.sampleRateHz} Hz。
-                    这通常意味着系统侧仍在走 SBC / AAC（Windows 自带栈不支持 LDAC），
-                    耳机的高清档位此时没有实际生效。
-                  </p>
-                {:else if snap.sampleRateHz !== null}
-                  <p class="mt-2 text-[12px] text-[var(--ok)]">
-                    系统端点 ≥96 kHz，与高清编码相符。这是**推断**：Windows 不公开实际协商的编解码器，
-                    只能说「不矛盾」，不能说「已确认在走 LDAC」。
-                  </p>
-                {/if}
-              {/if}
-              {#if stack?.inboxA2dpStack}
-                <p class="mt-2 text-[12px] text-[var(--warn)]">
-                  系统当前在用微软自带蓝牙音频栈（{stack.endpointDriverService}），它只支持 SBC / AAC，
-                  <strong>不支持 LDAC</strong>。要在这台 Windows 上真正走 LDAC，必须装支持 LDAC 的第三方
-                  A2DP 驱动（例如 Alternative A2DP Driver），然后在驱动里把编码选成 LDAC 并确认采样率 ≥96 kHz。
-                  装好后点下面的「重新检测」，这里会变成第三方驱动名。
-                </p>
-              {/if}
-              {#if !stack || stack.thirdPartyDrivers.length === 0}
-                <p class="hidden-noise mt-2">
-                  Windows 自带的蓝牙音频栈只走 SBC / AAC；要在 Windows 上真正用 LDAC，需要装支持 LDAC 的
-                  第三方 A2DP 驱动（例如 Alternative A2DP Driver）。上面这组按钮改的是**耳机侧**档位，
-                  系统侧编码由驱动决定，所以两者都要对得上才算「在用 LDAC」。
-                </p>
-              {/if}
-            </div>
-          </div>
-        {/if}
+        <div class="mt-3 flex flex-wrap gap-2">
+          <button class="pill" onclick={onopensettings}>打开声音设置</button>
+          <button class="pill" onclick={onopenbluetooth}>打开蓝牙设置</button>
+        </div>
         <p class="hidden-noise mt-2">
-          「耳机自报档位」来自蓝牙协议 0x91（组表见
-          ProtocolConfigurations.getHighDefinitionAudioCodec），是设备支持的编码/采样率档；
-          右边那条来自 Windows 音频端点{#if snap.audioDevice}（{snap.audioDevice}）{/if}，
-          是系统侧格式。两者不一致属正常，不要互相覆盖。
+          这里显示的是系统音频端点的实际格式（读不到就写「未读到」，不猜）。
+          Windows 自带的蓝牙音频栈只走 SBC / AAC，具体用哪个编码由系统驱动决定，应用无法更改；
+          耳机侧的高清档位不会改变系统侧的传输编码。
         </p>
       </section>
 
       <div class="flex justify-end">
-        <button class="btn" style="border-color: var(--err); color: var(--err);" onclick={onshutdown} disabled={busy}>
+        <button
+          class="btn"
+          style="border-color: var(--err); color: var(--err);"
+          onclick={onshutdown}
+          disabled={busy || !snap.supportsShutdown}
+          title={snap.supportsShutdown ? "向耳机发送 0xCE 直接关机" : "该机型未声明支持直接关机（0xD8 字节 10 bit0=false）"}
+        >
           耳机软关机
         </button>
       </div>
+      {#if !snap.supportsShutdown}
+        <p class="hidden-noise mt-2 text-right">
+          该机型未声明支持直接关机（0xD8 字节 10 bit0=false），按钮已禁用。
+        </p>
+      {/if}
     {/if}
 
     <!-- 设置（需求 8 快捷键 / 需求 14 升级渠道）：未连接时也可改 -->

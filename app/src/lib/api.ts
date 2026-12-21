@@ -21,11 +21,6 @@ export const setAncLevel = (level: number, progress: number | null = null) =>
   invoke<void>("set_anc_level", { level, progress });
 
 export const setEqLevel = (level: number) => invoke<void>("set_eq_level", { level });
-/** 切换 LDAC 档位：0=关 1=标准音质 2=最高音质（协议 0x49）。 */
-export const setLdacMode = (mode: number) => invoke<void>("set_ldac_mode", { mode });
-/** 调整高清档位（协议 0x92）；形状由机型组号决定，缺一侧传 null。 */
-export const setHdLevel = (ldac: number | null, lhdc: number | null) =>
-  invoke<void>("set_hd_level", { ldac, lhdc });
 
 export const setTimeOff = (minutes: number) => invoke<void>("set_time_off", { minutes });
 
@@ -85,8 +80,6 @@ export interface Preset {
   ancLevel: number | null;
   eqLevel: number | null;
   lockAnc: boolean;
-  /// 目标 LDAC 档位（0 关闭 / 1 标准音质 / 2 最高音质），null = 连上不动它。
-  ldacMode: number | null;
 }
 
 export const getPreset = () => invoke<Preset>("get_preset");
@@ -97,10 +90,8 @@ export const getSettings = () => invoke<Settings>("get_settings");
 export const setSettings = (settings: Settings) => invoke<Settings>("set_settings", { settings });
 
 /** 升级渠道信息（预留，只读配置，不联网）。 */
-/// Windows 侧 LDAC 取证（版本 / 第三方驱动 / 端点格式），不返回「已启用」这种结论。
-/// 打开 Windows「声音设置」（装完第三方 A2DP 驱动后核对端点/编码用）。
+/// 打开 Windows「声音设置」（核对当前音频端点与格式用）。
 export const openSoundSettings = () => invoke<void>("open_sound_settings");
-export const getLdacStack = () => invoke<import("./types").LdacStack>("get_ldac_stack");
 
 export const getUpdateInfo = () => invoke<UpdateInfo>("get_update_info");
 

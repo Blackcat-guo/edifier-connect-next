@@ -122,9 +122,37 @@ pub fn is_usb_interface(interface: &str) -> bool {
 /// 控制通道始终是蓝牙 SPP。这里只用于告诉用户「现在是插着线的」，
 /// 并作为需求 3「插线时蓝牙控制照旧可用」的可观测证据。
 pub fn wired_usb() -> Option<EndpointFormat> {
-    imp::candidates()
+    all_endpoints()
         .into_iter()
-        .filter(|c| is_usb_interface(&c.interface))
+        .filter(|e| e.is_usb())
+        .max_by_key(|e| e.sample_rate)
+}
+
+/// 全部渲染端点（枚举一次注册表，缓存 2 秒）。
+///
+/// 为什么要缓存：`MMDevices\Audio\Render` 逐键枚举 + 读二进制格式 blob 是本模块最贵的
+/// 操作。`current()` 与 `wired_usb()` 原本各扫一遍，而 `to_dto()` 每次状态变化都同时调
+/// 这两个——一次界面刷新就是两轮全表扫描。现在两者共用这一份快照。
+///
+/// 缓存窗口取 2 秒：`current()` 自己的 3 秒缓存仍在上层，这里只需挡住同一轮刷新里的重复调用。
+fn all_endpoints() -> Vec<EndpointFormat> {
+    use std::sync::{Mutex, OnceLock};
+    use std::time::{Duration, Instant};
+
+    type Cache = Option<(Instant, Vec<EndpointFormat>)>;
+    static CACHE: OnceLock<Mutex<Cache>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+
+    if let Ok(guard) = lock.lock() {
+        if let Some((at, list)) = guard.as_ref() {
+            if at.elapsed() < Duration::from_secs(2) {
+                return list.clone();
+            }
+        }
+    }
+
+    let found: Vec<EndpointFormat> = imp::candidates()
+        .into_iter()
         .filter_map(|c| {
             let (rate, channels, bits) = parse_waveformatex(&c.blob)?;
             Some(EndpointFormat {
@@ -136,7 +164,11 @@ pub fn wired_usb() -> Option<EndpointFormat> {
                 interface: c.interface,
             })
         })
-        .max_by_key(|e| e.sample_rate)
+        .collect();
+    if let Ok(mut guard) = lock.lock() {
+        *guard = Some((Instant::now(), found.clone()));
+    }
+    found
 }
 
 /// 候选端点打分：MAC 命中 > A2DP/USB 接口 > 名字命中。
@@ -190,23 +222,9 @@ pub fn current(model: Option<&str>, mac: Option<&str>) -> Option<EndpointFormat>
 
 /// 在所有渲染端点里挑一个最像「当前耳机」的。
 pub fn find_best(model: Option<&str>, mac: Option<&str>) -> Option<EndpointFormat> {
-    imp::candidates()
+    all_endpoints()
         .into_iter()
-        .filter_map(|c| {
-            let (rate, channels, bits) = parse_waveformatex(&c.blob)?;
-            let s = score(&c.interface, &c.label, mac, model);
-            Some((
-                s,
-                EndpointFormat {
-                    device: c.label,
-                    sample_rate: rate,
-                    channels,
-                    bits,
-                    driver: c.driver,
-                    interface: c.interface,
-                },
-            ))
-        })
+        .map(|e| (score(&e.interface, &e.device, mac, model), e))
         .max_by(|a, b| a.0.cmp(&b.0).then(a.1.sample_rate.cmp(&b.1.sample_rate)))
         .map(|(_, e)| e)
 }
@@ -289,68 +307,6 @@ mod imp {
     }
 }
 
-#[cfg(test)]
-mod ldac_stack_tests {
-    use super::*;
-
-    #[test]
-    fn reads_a_plausible_windows_build() {
-        // 本机实测：CurrentBuildNumber 形如 26100（可能带 UBR）。读不到就直接失败，
-        // 免得「检测器写错了」被静默吞掉。
-        let build = windows_build().expect("应能读到 CurrentBuildNumber");
-        let major: u32 = build
-            .split('.')
-            .next()
-            .and_then(|s| s.parse().ok())
-            .expect("版本号应是数字");
-        assert!(major >= 10_000, "Windows 10 及以上的内部版本号应 >= 10000，实得 {build}");
-    }
-
-    #[test]
-    fn stack_reports_build_and_keeps_endpoint_fields_consistent() {
-        let s = ldac_stack(None, None);
-        assert!(s.windows_build.is_some());
-        // 端点是「读得到才有」，读到时格式文案与采样率必须同时存在（不能只有一半）。
-        assert_eq!(s.endpoint_format.is_some(), s.endpoint_rate.is_some());
-        // 第三方驱动列表是事实型输出：不塞占位字符串。
-        assert!(s.third_party_drivers.iter().all(|d| !d.trim().is_empty()));
-    }
-}
-#[cfg(test)]
-mod driver_binding_tests {
-    use super::*;
-
-    /// 本机实测原值（`{83da6326-...},3`），照抄不做修饰。
-    const REAL: &str = r"microsoft_bluetooth_a2dp_src.inf:00a2c5fc7d8ad5f7:BthA2dpSrc:10.0.26100.1:BTHENUM\{0000110B-0000-1000-8000-00805F9B34FB}";
-
-    #[test]
-    fn splits_inf_and_service_from_real_binding() {
-        let (inf, service) = parse_driver_binding(REAL).expect("本机原值应能解析");
-        assert_eq!(inf, "microsoft_bluetooth_a2dp_src.inf");
-        assert_eq!(service, "BthA2dpSrc");
-    }
-
-    #[test]
-    fn rejects_malformed_bindings_instead_of_guessing() {
-        assert_eq!(parse_driver_binding(""), None);
-        assert_eq!(parse_driver_binding("onlyone"), None);
-        assert_eq!(parse_driver_binding("a.inf:hash"), None);
-        // service 为空也算不合格：不能让调用方把空串当成「有第三方驱动」。
-        assert_eq!(parse_driver_binding("a.inf:hash:"), None);
-    }
-
-    #[test]
-    fn inbox_stack_is_detected_on_this_machine() {
-        let s = ldac_stack(None, None);
-        if let Some(service) = s.endpoint_driver_service.as_deref() {
-            // 本机当前绑定的是微软自带栈；若将来装了第三方驱动，这个断言会失效，
-            // 所以只在驱动名确实是 BthA2dp* 时要求 true，其余只做一致性检查。
-            if service.starts_with("BthA2dp") {
-                assert!(s.inbox_a2dp_stack, "驱动是 {service} 却报不是自带栈");
-            }
-        }
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -436,164 +392,6 @@ mod tests {
         assert!(e.sample_rate >= 8_000, "采样率不合理：{}", e.sample_rate);
     }
 }
-
-/// Windows 蓝牙音频栈的「能不能真的走 LDAC」取证结果。
-///
-/// 诚实边界：Windows 自带 A2DP 栈不提供 LDAC（只有 SBC / AAC），要真正用 LDAC 必须装
-/// 第三方 A2DP 驱动（例如 Alternative A2DP Driver）。这一点**本机无法用公开 API 直接测量**，
-/// 所以这里只报「实测得到的事实」：
-/// 1. Windows 版本号（注册表真实值）；
-/// 2. 除微软自带外，是否装了别的蓝牙音频驱动（扫 Services 得到，名字照抄）；
-/// 3. 当前 A2DP 渲染端点的格式（来自 `current()`，48k/16bit 之类）。
-/// 结论文案由前端按这三条拼，不在这里编造「已启用 LDAC」。
-#[derive(Debug, Clone, serde::Serialize, Default)]
-#[serde(rename_all = "camelCase")]
-pub struct LdacStack {
-    /// 形如 `26100.1742`（CurrentBuildNumber + UBR）；读不到就是 None。
-    pub windows_build: Option<String>,
-    /// 非微软的蓝牙音频相关驱动服务显示名（可能为空）。
-    pub third_party_drivers: Vec<String>,
-    /// 系统 A2DP 端点格式文案（`48 kHz · 立体声 · 16 bit`），与耳机侧 LDAC 档位是两条独立证据。
-    pub endpoint_format: Option<String>,
-    /// 系统端点采样率（Hz）。
-    pub endpoint_rate: Option<u32>,
-    /// 该端点绑定的驱动 INF 文件名（`microsoft_bluetooth_a2dp_src.inf` 之类）。
-    pub endpoint_driver_inf: Option<String>,
-    /// 该端点绑定的驱动服务名（`BthA2dpSrc` 之类）。
-    pub endpoint_driver_service: Option<String>,
-    /// 端点驱动就是微软自带 A2DP 栈（`BthA2dp*`）时为 true。
-    /// 该栈只支持 SBC / AAC，因此为 true 时「Windows 侧走 LDAC」不可能成立——这是**事实判定**，
-    /// 依据是驱动绑定值，不是猜。
-    pub inbox_a2dp_stack: bool,
-    /// 当前系统音频端点是否走 USB 有线（插着 USB-C 数据线）。
-    pub endpoint_is_usb: bool,
-    /// 漫步者 USB 有线音频端点存在时的事实（含格式），否则 None。
-    pub wired_audio: Option<String>,
-}
-
-/// 微软自带的蓝牙音频服务/驱动名（不当作「第三方 LDAC 驱动」）。
-const INBOX_DRIVERS: [&str; 6] = [
-    "BthA2dp",
-    "BthAvrcpTg",
-    "BthHFEnum",
-    "BthMini",
-    "BthLEEnum",
-    "Microsoft Bluetooth",
-];
-
-pub fn ldac_stack(model: Option<&str>, mac: Option<&str>) -> LdacStack {
-    let endpoint = current(model, mac);
-    let binding = endpoint.as_ref().and_then(|e| e.driver.as_deref()).and_then(parse_driver_binding);
-    let (inf, service) = match binding {
-        Some((inf, service)) => (Some(inf), Some(service)),
-        None => (None, None),
-    };
-    let inbox = service
-        .as_deref()
-        .map(|s| s.to_ascii_lowercase().starts_with("btha2dp"))
-        .unwrap_or(false);
-    let endpoint_is_usb = endpoint.as_ref().map(|e| e.is_usb()).unwrap_or(false);
-    let wired = wired_usb();
-    LdacStack {
-        windows_build: windows_build(),
-        third_party_drivers: third_party_bt_audio_drivers(),
-        endpoint_rate: endpoint.as_ref().map(|e| e.sample_rate),
-        endpoint_format: endpoint.map(|e| e.summary()),
-        endpoint_driver_inf: inf,
-        endpoint_driver_service: service,
-        inbox_a2dp_stack: inbox,
-        endpoint_is_usb,
-        wired_audio: wired.map(|e| e.summary()),
-    }
-}
-
-/// 拆注册表里的 `INF:hash:service:version:instance` 绑定串。
-///
-/// 本机实测原值（W820NB 的 A2DP 渲染端点）：
-/// `microsoft_bluetooth_a2dp_src.inf:00a2c5fc7d8ad5f7:BthA2dpSrc:10.0.26100.1:BTHENUM\{0000110B-...}`。
-/// 只取前两段有意义的部分（INF 与 service）；格式不符就返回 None，不猜。
-pub fn parse_driver_binding(raw: &str) -> Option<(String, String)> {
-    let mut parts = raw.split(':');
-    let inf = parts.next()?.trim();
-    let _hash = parts.next()?;
-    let service = parts.next()?.trim();
-    if inf.is_empty() || service.is_empty() {
-        return None;
-    }
-    Some((inf.to_string(), service.to_string()))
-}
-
-/// 读 `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion` 的 showstopper 版本号。
-/// 只有 Windows 有注册表；其它目标返回 `None`（`ldac_stack` 会照实显示「未读到」）。
-#[cfg(windows)]
-fn windows_build() -> Option<String> {
-    let hklm = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE);
-    let key = hklm
-        .open_subkey(r"SOFTWARE\Microsoft\Windows NT\CurrentVersion")
-        .ok()?;
-    let build: String = key.get_value("CurrentBuildNumber").ok()?;
-    let ubr: Option<u32> = key.get_value("UBR").ok();
-    Some(match ubr {
-        Some(u) => format!("{build}.{u}"),
-        None => build,
-    })
-}
-
-#[cfg(not(windows))]
-fn windows_build() -> Option<String> {
-    None
-}
-
-/// 扫 `HKLM\SYSTEM\CurrentControlSet\Services` 的 DisplayName，挑出与蓝牙音频相关、
-/// 且不是微软自带的驱动。只报**名字**，不猜它支不支持 LDAC（用户自己能认出来）。
-#[cfg(windows)]
-fn third_party_bt_audio_drivers() -> Vec<String> {
-    let hklm = winreg::RegKey::predef(winreg::enums::HKEY_LOCAL_MACHINE);
-    let Ok(services) = hklm.open_subkey(r"SYSTEM\CurrentControlSet\Services") else {
-        return Vec::new();
-    };
-    let mut found: Vec<String> = Vec::new();
-    for name in services.enum_keys().flatten() {
-        let Ok(key) = services.open_subkey(&name) else {
-            continue;
-        };
-        let display: String = key.get_value("DisplayName").unwrap_or_default();
-        let probe = format!("{name} {display}").to_lowercase();
-        let audio_like = probe.contains("a2dp")
-            || probe.contains("bluetooth audio")
-            || probe.contains("蓝牙音频")
-            || probe.contains("ldac")
-            || probe.contains("aptx");
-        if !audio_like {
-            continue;
-        }
-        if INBOX_DRIVERS
-            .iter()
-            .any(|inbox| name.eq_ignore_ascii_case(inbox) || display.contains(inbox))
-        {
-            continue;
-        }
-        let label = if display.trim().is_empty() {
-            name
-        } else {
-            format!("{display}（{name}）")
-        };
-        found.push(label);
-    }
-    found.sort();
-    found.dedup();
-    found
-}
-
-/// 非 Windows 目标没有这些服务键；返回空表（UI 会显示「未检测到」而不是谎报）。
-#[cfg(not(windows))]
-fn third_party_bt_audio_drivers() -> Vec<String> {
-    Vec::new()
-}
-
-
-
-
 
 #[cfg(test)]
 mod wired_tests {

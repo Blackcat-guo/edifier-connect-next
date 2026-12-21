@@ -39,7 +39,7 @@ edifier-connect-next/
 ```powershell
 cd D:\Users\Documents\Object\edifierConnect\edifier-connect-next
 cargo test -p edifier-core              # 95 passed（2026-10-27 实测）
-cargo test -p edifier-connect-next      # 51 passed, 1 ignored（ignore 的是真机取数）
+cargo test -p edifier-connect-next      # 46 passed, 1 ignored（ignore 的是真机取数；2026-12-21 实测，LDAC 测试随功能下线删除后从 51 降到 46）
 cd app; pnpm run check                  # svelte-check: 0 errors, 0 warnings（--fail-on-warnings）
 cd app; pnpm run build                  # vite 产物
 cargo build -p edifier-connect-next     # target\debug\edifier-connect-next.exe
@@ -106,7 +106,7 @@ pnpm tauri android build --apk --debug --target aarch64
 | GATT 服务/特征 UUID 规律 | `…-1a48-11e9-ab14-d663bd873d93`；服务 `48097901`、notify `48090001`、write `48090002` | 产品库 + 真机回包 |
 | **广播地址 ≠ 经典 MAC** | 经典 `CC:14:BC:1E:96:0E`，广播 `CC:14:B0:1E:96:0E` | `blelink` 实测；所以身份靠 `0xC8` 自报，不靠地址 |
 | 会话语义 | 经典 SPP：一个 RFCOMM 会话只回应第一条命令；BLE：可连续发 | 真机实测 |
-| 回包窗口 | 普通 2500 ms；`0x49`(LDAC 写) 4500 ms | 真机实测 `0x49` 回包约 2–4 s |
+| 回包窗口 | 统一 2500 ms（`0x49` 的 4500 ms 特例已随 LDAC 功能下线删除） | 真机实测 `0x49` 回包约 2–4 s，但应用已不再发它 |
 
 帧：请求按 V1 线帧 `AA | len | opcode | payload | crc_hi | crc_lo`（CRC 种子 `0x2019`，含帧头与长度累加）；回包是 `BB` 头，必须**按 BB 头重算 CRC** 再交给 `FrameAssembler`（直接把 AA 改 BB 会全帧被丢）。
 
@@ -227,7 +227,7 @@ pnpm tauri android build --apk --debug --target aarch64
 | 6 | 支持现有 + 后续固件的绝大部分功能（尤其 ANC、EQ） | 🟡 ANC/EQ/电量/LDAC/定时/风噪/省电/GATT 已封装并验证；但 `opcodes.rs` 205 条里实际封装 27 条（≈13%），游戏模式/触控/改名/OTA 只有构造器**无调用点** |
 | 7 | 挂件功能（桌面悬浮窗） | ✅ 真机验证：右下角留白 14 px、`alwaysOnTop`、全局快捷键开关 |
 | 8 | Windows 不专门适配蓝牙/WiFi，用系统自带 | ✅ 走 WinRT（`winble`），不自带蓝牙栈 |
-| 9 | 显示当前采样率、LDAC 相关设置 | ✅ 采样率取系统端点格式（Windows 注册表 / Android `BluetoothCodecStatus`）；LDAC 面板 + 预设档位。`0x91`/`0x48` 本机无回包 → 界面显式写「未读到」，不填推测值 |
+| 9 | 显示当前采样率、LDAC 相关设置 | 🟡 **采样率已实现**（Windows 读渲染端点格式）；**LDAC 相关设置已按用户决定整体删除**——Windows 自带 A2DP 栈只支持 SBC/AAC，应用无法让系统侧走 LDAC，留着按钮只会骗人（详见 §14） |
 | 10 | 安卓通知栏快捷开关：切降噪 + 显采样率 | 🟡 `StatusNotificationService.kt`（通知内三档降噪 + 电量 + 采样率）+ `AncTileService.kt`（磁贴）；dex/manifest 已核对，**未上真机** |
 | 11 | 安卓实现官方 App 功能（我的设备/支持设备/配对弹窗/小组件） | 🟡 Windows 侧「我的设备」「支持的型号」CDP 验证通过；Android `bond()` 配对、`StatusWidget` 小组件、磁贴**仅编译** |
 | 12 | UI 类似参考图，可加动漫元素 | ✅ 令牌 + 扫描线 + 自绘标题栏；视觉只能用 DOM/a11y 断言（无截图能力） |
@@ -272,7 +272,7 @@ pnpm tauri android build --apk --debug --target aarch64
 
 ## 8. 未验证 / 不能吹的点
 
-1. `0x91`（HD 编码档查询）本机 **能力位 `D8[22] bit0` 不存在** → 一律不发，UI「耳机自报档位」显示「未读到」。`0x48`（LDAC 查询）在 2026-10-27 的 BLE 实测**有回包**（`BB 02 48 01`，标准音质）；旧结论「本机无回包」至少是状态相关的，读取端仍必须容忍超时。
+1. `0x91`（HD 编码档）与 `0x48`（LDAC 档）**应用层已不再自动查询**（2026-12-21 随 LDAC 功能下线删除，见 §14）。协议构造器仍在 `core/src/commands.rs`，`Snapshot` 字段与 `apply()` 分支也保留——若将来真要读，回包仍会被解析。历史观测：`0x91` 的能力位 `D8[22] bit0` 本机不存在；`0x48` 在 2026-10-27 BLE 实测有回包（`BB 02 48 01`，标准音质），但旧结论「无回包」至少是状态相关的，读取端必须容忍超时。
 2. ANC 组 13 的**完整语义**未取证（只知道字节是组表下标）：UI 用「模式 1..5」+ 明示「组 13 语义以设备能力位为准」。
 3. `0xD1` 定时关机的**单位**（分钟/半小时）未确证；当前按分钟。
 4. `0xD8` 的 `[20]` 之后位域未取证 → 一律 `false`，不谎报能力。
@@ -384,7 +384,7 @@ pnpm tauri android build --apk --debug --target aarch64
 
 ### 12.4 新增纪律
 
-1. **`0x91` 只能由 `D8[22] bit0` 触发**，不要拿 LDAC/LHDC 位代替；发出去没人回时也不能判死链。
+1. ~~**`0x91` 只能由 `D8[22] bit0` 触发**~~ → 2026-12-21 起应用层不再发 `0x91`（见 §14）。保留此条作为历史纪律：**发出去没人回时不能判死链**，这条至今有效。
 2. **回包超时 ≠ 链路故障**。写失败（HRESULT/拒绝/未成功）才判死链；超时要继续发后续命令，否则查询队列会被一条慢命令堵死。
 3. **连接首轮 `0xD8` 的补查必须在 `connect_impl` 显式排队**。后台泵只在 `updates.contains(Capabilities)` 时补查，而首轮更新已被 `session_pump_first` 消费。
 4. **游戏回包是 `[sceneIndex, (groupIndex?)]`**，简单机型 1 字节；不要把第一批字节当组号。
@@ -443,3 +443,74 @@ pnpm tauri android build --apk --debug --target aarch64
 2. **托盘原生菜单点按**：左键回主窗、游戏模式勾选项未做 UI 自动化；逻辑已有编译与启动日志。
 3. **桌面歌词（需求 17）**：媒体信息已打通，但歌词来源（SMTC 时间轴 + LRC/平台接口）和置顶歌词窗仍未排期。
 4. **Android 媒体控制**：没有对应系统 API 封装，当前隐藏/显示「仅 Windows 可用」。
+
+## 14. 2026-12-21 本轮：LDAC 整体下线 + 性能重构（Windows-only）
+
+用户原话（m01457/m01458）：「现在先做windows版本就行，我到时候会叫你做安卓app。1.UI改成苹果风格。2. 现在功能并不完善，有些并没有效果，且无法实现DLAC的话就删除掉相应的按钮以及文件。3.优化软件运行性能。」
+
+### 14.1 LDAC 为什么整体删除（而不是修）
+
+§5 已经实测过：本机 A2DP 渲染端点绑的是 `BthA2dpSrc`，微软自带栈只支持 SBC/AAC，**应用无法让系统侧走 LDAC**。旧实现里那些按钮能做的最多是「把耳机侧档位写进设备」（`0x49`），PC 侧输出依然是 SBC/AAC——留着按钮等于骗用户。因此按用户决定整体下线。
+
+| 删掉的东西 | 位置 |
+|---|---|
+| LDAC 取证面板 / 按钮 / 预设档位选择器 | `MainView.svelte`、`App.svelte`、`api.ts`、`types.ts` |
+| `LdacStack` 结构体、`ldac_stack()`、`parse_driver_binding()`、`windows_build()`、`third_party_bt_audio_drivers()`、`INBOX_DRIVERS` 及其测试 | `app/src-tauri/src/audio.rs`（581 → 423 行） |
+| IPC 命令 `set_ldac_mode` / `set_hd_level` / `get_ldac_stack` | `app/src-tauri/src/commands.rs` + `lib.rs` 的 `generate_handler!` |
+| `StateDto` 的 `supportsLdac` / `supportsLhdc` / `ldacMode` / `hdSampleRate` / `hdGroup` | `commands.rs::StateDto`、`types.ts` |
+| `preset.ldacMode` 字段、`want_ldac()`、LDAC 范围校验 | `app/src-tauri/src/preset.rs` |
+| 诊断用 CLI `app/src-tauri/src/bin/ldac.rs`（整文件删除） | 硬编码 MAC、会真的写设备，不该随仓库发 |
+| `0x91`（HD 档）/ `0x48`（LDAC 档）的**自动补查** | `core/src/session.rs::capability_queries` |
+| `0x49` 的 4500 ms 特例回包窗口 | `ble.rs` / `ble_android.rs`，统一回 `REPLY_WINDOW` = 2500 ms |
+
+**保留**（有意为之，别当残留删）：`core/src/commands.rs` 里的 `LdacMode` / `parse_ldac_mode` / `ldac_query` / `ldac_set` / `HdCodec` / `parse_hd_codec` / `hd_codec_set` 与它们的单测；`Snapshot.ldac_mode` / `hd_codec` 字段与 `apply()` 分支。这些是**已取证的协议知识**，删掉等于丢证据；将来（比如做 Android 版，系统侧真能协商 LDAC）可以直接用。
+
+### 14.2 性能改动（都是结构性问题，不是微优化）
+
+| 问题 | 改法 |
+|---|---|
+| 后台泵**持会话锁做网络 I/O**：一条超时命令等满 2.5 s，期间 `get_state` 与所有按钮都排锁后面 | 拆出 `ble::send_pending(link, frames)`（纯 I/O，不需要 session）；泵与命令层都是「锁内取 `(link, frames)` → 松锁 I/O → 回包再抢锁 `push_rx`」 |
+| 命令层改完档位要等下一个 300 ms 泵 tick 才真正发出去，界面 `sync()` 读到旧值 → 用户感觉「切模式慢」 | 新增 `commands::flush_now(&AppState) -> usize`：立即收发 + `pump()`。所有 setter 与 `refresh_device_info` 都改走它 |
+| 命令层 `flush_now` 与泵的 `send_pending` 并发收发，回包无 opcode 关联会互相抢 | `ble.rs` 加 `static FLUSH_GATE: tokio::sync::Mutex<()>`，`send_pending` 全程串行 |
+| `to_dto` 每次都两次枚举 `MMDevices\Audio\Render`（`current()` + 未缓存的 `wired_usb()`） | `audio.rs` 加 `all_endpoints()` + 2 s `OnceLock` 缓存；`wired_usb()` / `find_best()` 都基于它 |
+| 每次 `state-changed` 都跑一遍 `get_ldac_stack()`，它枚举整个 `HKLM\SYSTEM\CurrentControlSet\Services` | 随 LDAC 下线一起删除（单次收益最大的项） |
+| SMTC 每次读取都 `spawn_blocking` 新建 runtime + `CoInitializeEx`，前端每 3 s 轮询一次 | `media.rs` 加常驻 `smtc` 线程（`OnceLock<mpsc::Sender<Job>>`），runtime 与 COM 只初始化一次 |
+| `list_supported_models` 每敲一个字都重新解析 1.06 MB JSON | `ProductDb::shared()`（`OnceLock`），`builtin()` 改为返回它 |
+| `focus.req` 每 300 ms 走一次 `app_config_dir()` + `exists()` | 启动时算一次路径，每 4 拍（≈1.2 s）检查一次 |
+| 正式版每条命令都逐字节 `format!`+`join` 拼 hex 日志 | `ble::trace_frames()` 读 `EDC_TRACE` 环境变量，默认关闭 |
+| 前端三个 `onStateChanged` 监听各发一次 IPC；`sync()` 还置 `busy` 把按钮全禁用 | 合并为一个监听；`sync()` 走 `quietly()` 不置 `busy`；加 `syncInFlight/syncQueued` 合并突发 |
+| 媒体轮询在窗口不可见时照跑 | `refreshMedia()` 按 `document.visibilityState` 门控 |
+
+### 14.3 顺手修掉的功能缺陷
+
+1. **倒计时显示会冻结**：原来只靠 `state-changed` 刷新，安静设备上标签几分钟不动。改为 `MainView.svelte` 本地 1 s 走秒（`countdownAnchor` + `clockTick` + `countdownLeft` 派生），后端值到了就重新锚定。
+2. **断开后过期倒计时会误关机**：`disconnect_device` 不清 `countdown`，过期检查在 `if let Some(s)` 里静默失效，下次连上第一条 tick 就发 `0xCE`。现在断开时 `take()` 并 emit `countdown-cancelled`。
+3. **`0xCE` 门控用错能力位**：改用 `is_support_shutdown`（`0xD8` 字节 10 bit0），不是 `supports_timer_shutdown`。`StateDto` 新增 `supportsShutdown` 单独暴露；主窗「耳机软关机」与「开始倒计时」都按它置灰并给出原因。
+4. **定时关机没有能力门控**：`set_time_off` 现在先查 `is_support_timer_shutdown`，false 就拒绝发帧；发出后 `flush_now` 让界面立刻看到新值。
+5. **预设里的音效档位绕过组表校验**：`connect_impl` 改为按 `eq_group_index` + `tables::eq_name()` 校验，查不到就跳过并记日志。
+6. **开机自启状态会说谎**：`autostart::is_enabled()` 现在比对注册表里的 exe 路径与 `current_exe()`；`App.svelte` 挂载时补调 `launch_at_startup_state()`（原来恒显示关闭）。
+7. **设置回滚不对称**：`set_settings` 里自启失败时，除回滚磁盘，还会把快捷键注册退回旧值，否则会出现「界面显示旧键、实际按新键才响应」。
+8. **升级器两处安全/阻塞问题**：`curl` 加 `--proto-redir =https`（防 https→http 降级绕过 `require_https`）；`curl_get` / 下载 + sha256 全部包进 `tokio::task::spawn_blocking`，不再阻塞 async 执行器。
+
+### 14.4 本轮门禁（实测）
+
+- `cargo test -p edifier-core` → **95 passed, 0 failed**
+- `cargo test -p edifier-connect-next` → **46 passed, 0 failed, 1 ignored**（比 §12.3 的 51 少，差额是随 LDAC 一起删掉的测试）
+- `pnpm run check` → **0 errors, 0 warnings**
+- `pnpm run build` → 119 modules，`dist/assets/index-gpXkFL1_.css` 22.29 kB、`index-h6FGmomc.js` 101.70 kB
+- `cargo build -p edifier-connect-next` → 通过
+
+### 14.5 本轮纪律
+
+1. **改完 Rust 侧立刻核对行尾**：本仓库 `core.autocrlf=false` 且没有 `.gitattributes`，HEAD 里 `ble.rs`/`lib.rs`/`preset.rs` 是 CRLF，其余是 LF。用 PowerShell `WriteAllLines`/`Out-File` 改文件会一律写成 CRLF，diff 立刻膨胀成整文件重写（本轮 `commands.rs` 曾从 309 行变成 2807 行）。要保 LF 就用 `[System.IO.File]::WriteAllText($p, $t, (New-Object System.Text.UTF8Encoding($false)))`，并且先 `-replace "`r`n", "`n"`。
+2. **`.NET` 的文件 API 不跟随 `cd`**：`[System.IO.File]::ReadAllText('AGENTS.md')` 会去进程工作目录找，必须传绝对路径。
+3. **命令层写完立刻 `flush_now`**，不要依赖泵 tick：这是「切模式慢」的根因，也是界面显示旧值的根因。
+4. **能力位没有的开关必须置灰 + 说明原因**，不要让用户点了没反应（本轮把定时关机、软关机、倒计时都按能力位置灰了）。
+5. **删功能要删干净**：UI 按钮 → `api.ts` → IPC 命令 → `generate_handler!` → `StateDto` 字段 → 前端 `types.ts` → 后端实现 → 诊断 CLI，缺一处就会留下「按钮没了但命令还在」或「字段还在但没人填」。
+
+### 14.6 仍未做
+
+1. 本机 MSI 尚未用本轮源码重建（当前 `target\release\bundle\msi\EDIFIER Connect Next_0.1.0_x64_en-US.msi` 是 08:31 的旧产物）。
+2. CI 已改为只构建 Windows（`build.yml` 删掉 android job），但**尚未推送验证**。
+3. 真机复测：本轮改动（`flush_now` 即时收发、倒计时门控、自启状态）都只过了编译与单测，**没有对着耳机跑 CDP 脚本**。
+4. 桌面歌词（需求 17）仍未做。

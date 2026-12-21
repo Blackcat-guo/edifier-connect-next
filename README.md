@@ -99,13 +99,13 @@ cargo run -p edifier-connect-next --bin smoke    # 连真机跑一轮查询并�
 |---|---|---|---|
 | `check` | Ubuntu | 冻结锁文件安装前端依赖、`svelte-check`（警告即失败）、Vite 构建、协议核心 `cargo test` | — |
 | `windows` | Windows x64 | 应用层 `cargo test`、Tauri Release 构建、MSI 打包 | Actions Run 页面的 `edifier-connect-next-windows-x64`（未签名 MSI） |
-| `android` | Ubuntu + JDK 17 + Android SDK 36 + NDK 27.0.12077973 | 交叉编译 Rust 动态库并打包 ARM64 调试 APK | `edifier-connect-next-android-arm64-debug`（debug 签名 APK） |
 
 说明：
 
+- 当前只构建 **Windows**。Android 端代码仍在仓库里（协议核心与 `plugins/android-ble`），但 CI 不再出 APK——按计划先把 Windows 版做完整，Android 恢复构建时把 job 加回来即可（见下方本地构建命令）。
 - 仓库里的 `.cargo/config.toml` 指向 rsproxy 镜像，方便国内本地开发；CI 在 runner 上删除该文件，直接使用 crates.io。
 - 产物保存在对应 Actions Run 的 **Artifacts** 区域，保留 30 天。它们是构建快照，不会自动创建 GitHub Release；发布更新时仍需把安装包上传到 Release（见下一节）。
-- Windows MSI 与 Android 调试 APK 均未签名用于公开发布；正式分发需自行配置 Windows 代码签名证书与 Android 发布密钥（不要提交仓库）。
+- MSI 未签名用于公开发布；正式分发需自行配置 Windows 代码签名证书（不要提交仓库）。
 
 ## 仓库结构
 

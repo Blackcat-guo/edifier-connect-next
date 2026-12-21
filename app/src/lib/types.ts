@@ -41,8 +41,8 @@ export interface StateDto {
   firmwareVersion: string | null;
   supportsAnc: boolean;
   supportsTimerShutdown: boolean;
-  supportsLdac: boolean;
-  supportsLhdc: boolean;
+  /** 支持直接关机（0xCE）；倒计时到点发的就是它，与定时关机是两件事。 */
+  supportsShutdown: boolean;
   supportsInEar: boolean;
   supportsWindNoise: boolean;
   supportsOneToTwo: boolean;
@@ -58,12 +58,6 @@ export interface StateDto {
   audioFormat: string | null;
   /** 命中的系统端点名，供用户核对是不是那只耳机。 */
   audioDevice: string | null;
-  /** 设备自报的采样率档位文案（协议 0x91），如「96 kHz」。 */
-  hdSampleRate: string | null;
-  /** 该机型的高清档位组号（0x91 回包自带，排障用）。 */
-  hdGroup: number | null;
-  /** LDAC 档位文案（协议 0x48），如「最高音质」。 */
-  ldacMode: string | null;
   /** 客户端倒计时剩余秒数（null = 没在计时）。 */
   countdownSecs: number | null;
   /** 倒计时文案 mm:ss / h:mm:ss。 */
@@ -184,8 +178,7 @@ export const emptyState = (): StateDto => ({
   firmwareVersion: null,
   supportsAnc: false,
   supportsTimerShutdown: false,
-  supportsLdac: false,
-  supportsLhdc: false,
+  supportsShutdown: false,
   supportsInEar: false,
   supportsWindNoise: false,
   supportsOneToTwo: false,
@@ -198,31 +191,11 @@ export const emptyState = (): StateDto => ({
   sampleRateHz: null,
   audioFormat: null,
   audioDevice: null,
-  hdSampleRate: null,
-  hdGroup: null,
-  ldacMode: null,
   countdownSecs: null,
   countdownLabel: null,
   wiredUsb: false,
   wiredAudioFormat: null,
 });
-
-
-/// Windows 侧「LDAC 能不能真用」的取证结果（来自后端 `get_ldac_stack`）。
-/// 只报事实：Windows 版本、第三方蓝牙音频驱动、系统端点格式；结论由界面按这三条拼。
-export interface LdacStack {
-  windowsBuild: string | null;
-  thirdPartyDrivers: string[];
-  endpointFormat: string | null;
-  endpointRate: number | null;
-  /// 端点绑定的驱动 INF（如 `microsoft_bluetooth_a2dp_src.inf`）。
-  endpointDriverInf: string | null;
-  /// 端点绑定的驱动服务名（如 `BthA2dpSrc`）。
-  endpointDriverService: string | null;
-  /// 系统在用的是微软自带 A2DP 栈（只支持 SBC/AAC ⇒ 不可能走 LDAC）。
-  inboxA2dpStack: boolean;
-}
-
 
 
 

@@ -349,15 +349,13 @@ impl<L: Link> Session<L> {
         if caps.is_support_one_to_two {
             self.execute(&commands::one_to_two_query())?;
         }
-        // 高清档位 0x91 只认 `payload[22] bit0`（B22 isSupportHdAudioCodec），
-        // **不要**用 LDAC/LHDC 能力位代替：本机 W820NB 支持 LDAC 但 21 字节回包
-        // 根本没有 byte22，发 0x91 必然无人应答（真机 2026-10-27 实测）。
-        if caps.is_support_hd_audio_codec {
-            self.execute(&commands::hd_codec_query())?;
-        }
-        if caps.is_support_ldac {
-            self.execute(&commands::ldac_query())?;
-        }
+        // 高清档位 0x91 / LDAC 档位 0x48 都不再自动补查。
+        //
+        // 理由：这两条查询的消费方是「解码与采样率」卡里的耳机自报档位，而 Windows 侧
+        // 无论读回什么都不能让系统 A2DP 走 LDAC（自带栈只有 SBC/AAC），本机 W820NB 更是
+        // 连 byte22 都没有、0x91 必然无人应答。留着只会白占 2.5 s 回包窗口、拖慢连接。
+        // 协议构造器（hd_codec_query / ldac_query / ldac_set）与解析都还在 commands.rs，
+        // 有单测锁定；将来真要用（例如 Android 侧）手动发即可。
         Ok(())
     }
 }
@@ -480,55 +478,35 @@ mod tests {
     }
 
     #[test]
-    fn hd_codec_queries_are_gated_by_capabilities() {
-        // 能力位字节 [18] 两位都为 0 → 一条高清查询都不该发
-        let mut caps = vec![0u8; 31];
-        caps[0] = 0x0D; // 头戴式、ANC 组 13
-        let mut link = MockLink::new(true);
-        link.push_rx(response_v1(op::DEVICE_FUNCTION_QUERY, &caps));
-        let mut s = session_with(link);
-        s.pump();
-        s.capability_queries().unwrap();
-        // 注意：pump() 会补发 0xCC/0xD5（档位未知时的重试），所以这里断言的是
-        // 「没有高清档位查询」，不是「一帧都没写」。
-        let sent: Vec<u8> = s.link_mut().written.iter().map(|f| f[2]).collect();
-        assert!(
-            !sent.contains(&op::QUERY_HD_AUDIO_CODEC) && !sent.contains(&op::LDAC_STATE_QUERY),
-            "设备未声明 HD/LDAC 时不得发 0x91/0x48（实际 {sent:?}）"
-        );
-
-        // 只声明 LDAC（[18] bit2）→ 只发 0x48；0x91 需要 [22] bit0，不能拿 LDAC 位代替。
-        // 真机 W820NB 就是「支持 LDAC 但不支持 0x91」，旧逻辑会发 0x91 并因无回包判死链路。
-        let mut caps = vec![0u8; 31];
-        caps[0] = 0x0D;
-        caps[18] = 0b0000_0100;
-        let mut link = MockLink::new(true);
-        link.push_rx(response_v1(op::DEVICE_FUNCTION_QUERY, &caps));
-        let mut s = session_with(link);
-        s.pump();
-        s.capability_queries().unwrap();
-        let sent: Vec<u8> = s.link_mut().written.iter().map(|f| f[2]).collect();
-        assert!(
-            !sent.contains(&op::QUERY_HD_AUDIO_CODEC),
-            "只有 LDAC 位、没有 HD 位时不得发 0x91（实际 {sent:?}）"
-        );
-        assert!(
-            sent.contains(&op::LDAC_STATE_QUERY),
-            "设备声明 LDAC 后应补发 0x48（实际 {sent:?}）"
-        );
-
-        // 再声明 [22] bit0 → 0x91 才允许发。
-        caps[22] = 0b0000_0001;
-        let mut link = MockLink::new(true);
-        link.push_rx(response_v1(op::DEVICE_FUNCTION_QUERY, &caps));
-        let mut s = session_with(link);
-        s.pump();
-        s.capability_queries().unwrap();
-        let sent: Vec<u8> = s.link_mut().written.iter().map(|f| f[2]).collect();
-        assert!(
-            sent.contains(&op::QUERY_HD_AUDIO_CODEC),
-            "设备声明 B22 isSupportHdAudioCodec 后才发 0x91（实际 {sent:?}）"
-        );
+    fn hd_and_ldac_queries_are_never_sent_automatically() {
+        // 曾经这两条查询按能力位自动补发：0x91 要 [22] bit0、0x48 要 [18] bit2。
+        // 现在都不发——Windows 侧读回来没有消费方（系统 A2DP 只走 SBC/AAC），
+        // 而 0x48 在部分固件上不回包，会白占 2.5 s 回包窗口、拖慢连接。
+        for (label, byte18, byte22) in [
+            ("两位都为 0", 0u8, 0u8),
+            ("只有 LDAC 位", 0b0000_0100, 0),
+            ("只有 HD 位", 0, 0b0000_0001),
+            ("两位都有", 0b0000_0100, 0b0000_0001),
+        ] {
+            let mut caps = vec![0u8; 31];
+            caps[0] = 0x0D; // 头戴式、ANC 组 13
+            caps[18] = byte18;
+            caps[22] = byte22;
+            let mut link = MockLink::new(true);
+            link.push_rx(response_v1(op::DEVICE_FUNCTION_QUERY, &caps));
+            let mut s = session_with(link);
+            s.pump();
+            s.capability_queries().unwrap();
+            let sent: Vec<u8> = s.link_mut().written.iter().map(|f| f[2]).collect();
+            assert!(
+                !sent.contains(&op::QUERY_HD_AUDIO_CODEC),
+                "{label}：0x91 不再自动发（实际 {sent:?}）"
+            );
+            assert!(
+                !sent.contains(&op::LDAC_STATE_QUERY),
+                "{label}：0x48 不再自动发（实际 {sent:?}）"
+            );
+        }
     }
 
     #[test]

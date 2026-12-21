@@ -19,10 +19,6 @@ pub struct Preset {
     pub eq_level: Option<u8>,
     /// 锁定 ANC：设备上被切走后自动改回 `anc_level`。
     pub lock_anc: bool,
-    /// 目标 LDAC 档位（0 关闭 / 1 标准音质 / 2 最高音质），None = 不动。
-    /// 需求「windows 要适配 LDAC 音质」：连上就把耳机侧档位恢复成用户选的那档，
-    /// 避免每次重连掉回默认。系统侧能不能真走 LDAC 由 `audio::ldac_stack` 单独取证。
-    pub ldac_mode: Option<u8>,
 }
 
 impl Preset {
@@ -41,15 +37,6 @@ impl Preset {
     pub fn want_anc(&self) -> Option<u8> {
         if self.enabled {
             self.anc_level
-        } else {
-            None
-        }
-    }
-
-    /// 预设里的 LDAC 档位。`0`（关闭）是合法值，不能和「未设置」混为一谈。
-    pub fn want_ldac(&self) -> Option<u8> {
-        if self.enabled {
-            self.ldac_mode
         } else {
             None
         }
@@ -81,11 +68,6 @@ impl Preset {
             // 下发前用 `core::tables::eq_presets(group)` 再校验一次——表里没有就不发。
             if eq > 7 {
                 return Err(format!("音效档位必须是 0-7，收到 {eq}"));
-            }
-        }
-        if let Some(ldac) = self.ldac_mode {
-            if ldac > 2 {
-                return Err(format!("LDAC 档位必须是 0-2（0 关闭 / 1 标准 / 2 最高），收到 {ldac}"));
             }
         }
         Ok(())
@@ -122,7 +104,6 @@ mod tests {
             anc_level: Some(2),
             eq_level: Some(1),
             lock_anc: true,
-            ldac_mode: None,
         };
         assert_eq!(p.needs_lock(Some(1)), None);
         assert_eq!(p.want_eq(), None);
@@ -136,7 +117,6 @@ mod tests {
             anc_level: Some(2),
             eq_level: None,
             lock_anc: true,
-            ldac_mode: None,
         };
         assert_eq!(p.needs_lock(Some(2)), None, "已经是目标档位不该重发");
         assert_eq!(p.needs_lock(Some(3)), Some(2), "被切走要改回来");
@@ -150,7 +130,6 @@ mod tests {
             anc_level: Some(2),
             eq_level: None,
             lock_anc: false,
-            ldac_mode: None,
         };
         assert_eq!(p.needs_lock(Some(3)), None);
     }
@@ -173,7 +152,6 @@ mod tests {
             anc_level: Some(7),
             eq_level: Some(3),
             lock_anc: true,
-            ldac_mode: None,
         }
         .validate()
         .is_ok());
@@ -188,7 +166,6 @@ mod tests {
             anc_level: Some(2),
             eq_level: Some(1),
             lock_anc: true,
-            ldac_mode: None,
         };
         save(&dir, &p).expect("写入预设");
         assert_eq!(load(&dir), p);

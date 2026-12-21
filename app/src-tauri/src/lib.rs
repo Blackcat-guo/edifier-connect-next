@@ -193,7 +193,7 @@ pub fn run() {
 
                 // 需求 2 的「开机」部分（用户 2026-10-24 第 2 条）：
                 // 启动后自动连回「我的设备」里最近那台，连上后由 connect_impl 套用开机预设
-                // （ANC 档位 / 音效 / LDAC）。等 1.5 s 是为了让托盘、快捷键与前台界面先就绪，
+                // （ANC 档位 / 音效）。等 1.5 s 是为了让托盘、快捷键与前台界面先就绪，
                 // 避免连接日志和窗口创建抢同一个 WinRT apartment。
                 //
                 // 失败只在日志与事件里如实说明，不重试轰炸耳机（它可能正被手机占用）。
@@ -238,31 +238,62 @@ pub fn run() {
                 let bg = handle.clone();
                 tauri::async_runtime::spawn(async move {
                     let mut tick: u32 = 0;
+                    // 配置目录只在启动时算一次：旧写法每个 tick 都走一遍 `app_config_dir()`，
+                    // 300 ms 一次纯属白花。
+                    let focus_req = bg
+                        .path()
+                        .app_config_dir()
+                        .ok()
+                        .map(|d| d.join("focus.req"));
                     loop {
                         tick = tick.wrapping_add(1);
                         // 第二个实例请求把主窗亮出来（单实例守卫写下的 focus.req）。
-                        if let Ok(dir) = bg.path().app_config_dir() {
-                            let req = dir.join("focus.req");
-                            if req.exists() {
-                                let _ = std::fs::remove_file(&req);
-                                let _ = crate::commands::set_window_mode(bg.clone(), "main".into());
+                        // 每 4 拍（约 1.2 s）看一次就够——这是人手触发的事件，不是实时信号。
+                        if tick % 4 == 1 {
+                            if let Some(req) = focus_req.as_ref() {
+                                if req.exists() {
+                                    let _ = std::fs::remove_file(req);
+                                    let _ = crate::commands::set_window_mode(bg.clone(), "main".into());
+                                }
                             }
                         }
                         {
                             let state = bg.state::<AppState>();
+                            // 把「等网络」挪到会话锁外面。
+                            //
+                            // 旧写法是「持锁 → flush.await」：一条超时命令要等满 2.5 s，
+                            // 这期间 `get_state` 和所有按钮命令都排在锁后面，用户看到的就是
+                            // 「点了半天界面才动」。现在锁内只取待发帧与链路句柄，松锁做 I/O，
+                            // 回包再抢锁塞回会话。
+                            let drained = {
+                                let mut guard = state.session.lock().await;
+                                guard.as_mut().map(|s| {
+                                    let link = s.link_mut().clone();
+                                    let frames = link.take_pending();
+                                    (link, frames)
+                                })
+                            };
+                            if let Some((link, frames)) = drained {
+                                if !frames.is_empty() {
+                                    let (replies, _ok, _dead) =
+                                        crate::ble::send_pending(link, frames).await;
+                                    let mut guard = state.session.lock().await;
+                                    if let Some(s) = guard.as_mut() {
+                                        for wire in replies {
+                                            s.push_rx(&wire);
+                                        }
+                                    }
+                                }
+                            }
                             let mut guard = state.session.lock().await;
                             let mut dead = false;
                             if let Some(s) = guard.as_mut() {
-                                // 传输层是「一条命令一次会话」，所以先把排队的帧打出去，
-                                // 回包进收件队列后再统一解帧（见 src/ble.rs lush）。
-                                let link = s.link_mut().clone();
-                                crate::ble::flush(link, s).await;
                                 let updates = s.pump();
-                                // 需求 9：能力位一到手就补查高清档位/LDAC 档位
-                                // （EDC 也是拿到 `0xD8` 后才查，不支持就不发）。
+                                // 能力位一到手就补查设备名/固件/游戏/风噪等（拿到 `0xD8` 才查，不支持就不发）。
+                                // 高清档位与 LDAC 档位已不再自动补查：Windows 侧用不到，见 core/session.rs。
                                 if updates.contains(&edifier_core::session::Update::Capabilities) {
                                     if let Err(e) = s.capability_queries() {
-                                        eprintln!("[hd] 补查失败：{e}");
+                                        eprintln!("[caps] 补查失败：{e}");
                                     }
                                 }
                                 let p = state.preset.lock().await.clone();
@@ -276,13 +307,26 @@ pub fn run() {
                                         .unwrap_or(false)
                                 };
                                 if expired {
-                                    match s.execute(&edifier_core::commands::shutdown()) {
-                                        Ok(()) => {
-                                            let link = s.link_mut().clone();
-                                            crate::ble::flush(link, s).await;
-                                            let _ = s.pump();
+                                    // 0xCE 的开关是 `is_support_shutdown`（字节 10 bit0），
+                                    // 不是定时关机位——能设定时 ≠ 能立刻关机。没这一位就别发。
+                                    let can_shutdown = s
+                                        .snapshot()
+                                        .capabilities
+                                        .as_ref()
+                                        .is_some_and(|c| c.is_support_shutdown);
+                                    if can_shutdown {
+                                        match s.execute(&edifier_core::commands::shutdown()) {
+                                            Ok(()) => {
+                                                let link = s.link_mut().clone();
+                                                crate::ble::flush(link, s).await;
+                                                let _ = s.pump();
+                                            }
+                                            Err(e) => eprintln!("[timer] 下发软关机失败：{e}"),
                                         }
-                                        Err(e) => eprintln!("[timer] 下发软关机失败：{e}"),
+                                    } else {
+                                        eprintln!(
+                                            "[timer] 该机型未声明支持直接关机（0xD8 字节 10 bit0=false），倒计时到点只清计时"
+                                        );
                                     }
                                     *state.countdown.lock().await = None;
                                     bg.emit("countdown-fired", ()).ok();
@@ -383,8 +427,7 @@ pub fn run() {
                             }
 
                             // 链路死了要自己重建，不能只把会话丢掉。
-                            //
-                            // 本机实测（2026-10-23 02:00）：写 `0x49`（LDAC 档位）会让耳机
+                            // 本机实测（2026-10-23 02:00）：有些写入（例如切换音频编码档位）会让耳机
                             // 重配音频链路，BLE 连接随即失效——写完回包正常，之后所有写入报
                             // 0x800704C7（已取消）→ 0x80000013（该对象已关闭）。用户看到的是
                             // 「连着但什么都点不动」。所以这里静默重连一次（冷却 5s）。
@@ -397,12 +440,10 @@ pub fn run() {
 
                             // 自动重连：只要用户没有主动断开（`state.address` 仍在），
                             // 会话丢了就要一直试着恢复。
-                            //
-                            // 为什么必须「一直试」而不是试一次：写 `0x49`（LDAC 档位）会让
-                            // 耳机重配音频链路并**短暂停止广播**（本机实测 02:30：立刻重连
-                            // 报「没有找到该设备的漫步者 SPP 服务」，因为此时既没广播、经典
-                            // 链路也没起来）。只试一次就放弃，用户看到的就是「写个 LDAC 就
-                            // 彻底连不上了」。冷却 4s 重试即可自愈。
+                            // 为什么必须「一直试」而不是试一次：重配音频链路时耳机会
+                            // **短暂停止广播**（本机实测 02:30：立刻重连会报「没有找到该设备的
+                            // 漫步者 SPP 服务」，因为此时既没广播、经典链路也没起来）。只试一次就放弃，
+                            // 用户看到的就是「改个设置就彻底连不上了」。冷却 4s 重试即可自愈。
                             if guard.is_none() {
                                 let addr = state.address.lock().await.clone();
                                 if let Some(addr) = addr {
@@ -462,11 +503,9 @@ pub fn run() {
             commands::refresh_state,
             commands::set_anc_level,
             commands::set_eq_level,
-            commands::set_ldac_mode,
             commands::open_sound_settings,
             commands::link_state,
             commands::open_bluetooth_settings,
-            commands::set_hd_level,
             commands::set_time_off,
             commands::cancel_time_off,
             commands::set_in_ear,
@@ -486,7 +525,6 @@ pub fn run() {
             commands::get_update_info,
             commands::set_countdown,
             commands::cancel_countdown,
-            commands::get_ldac_stack,
             commands::list_known_devices,
             commands::forget_device,
             commands::list_supported_models,

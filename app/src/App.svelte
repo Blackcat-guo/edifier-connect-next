@@ -16,7 +16,6 @@
   let scanning = $state(false);
   let busy = $state(false);
   let error = $state<string | null>(null);
-  let stack = $state<import("./lib/types").LdacStack | null>(null);
   /**
    * 系统侧 A2DP 能力（Android 才有真值；Windows 恒为 available=false）。
    * 需求 9/10 的「采样率」在 Android 上以它为准，因为协议侧的 0x91/0x48 在部分固件不回包。
@@ -25,7 +24,7 @@
   /** 系统媒体会话（Windows SMTC）；Android 不轮询，保持 null。 */
   let media = $state<import("./lib/types").MediaInfo | null>(null);
   const isAndroid = /Android/i.test(navigator.userAgent);
-  let preset = $state<api.Preset>({ enabled: false, ancLevel: null, eqLevel: null, lockAnc: false, ldacMode: null });
+  let preset = $state<api.Preset>({ enabled: false, ancLevel: null, eqLevel: null, lockAnc: false });
   let settings = $state<Settings>({ floatingShortcut: "Ctrl+Alt+E", updateFeed: "", knownDevices: [], theme: "dark", watermark: true, autoStandardOnConnect: true, autoConnectLast: true, launchAtStartup: false });
   let myDevices = $state<import("./lib/types").KnownDevice[]>([]);
   let models = $state<import("./lib/types").ModelInfo[]>([]);
@@ -51,9 +50,40 @@
     }
   }
 
+  /**
+   * 后台刷新：不碰 `busy`。
+   *
+   * 状态事件 300 ms 就来一次，如果也走 `guard`，界面每 300 ms 就整体置灰一次，
+   * 用户看到的「点了没反应」多半来自这里。后台读失败只在控制台留痕，不弹红条。
+   */
+  async function quietly<T>(label: string, fn: () => Promise<T>): Promise<T | null> {
+    try {
+      return await fn();
+    } catch (e) {
+      console.warn(`${label}失败`, e);
+      return null;
+    }
+  }
+
+  // 状态事件在设备活跃时每 300 ms 就来一次，而每次 sync 都要一次 IPC + 一次注册表读取。
+  // 同一时刻只允许一个在飞，后来的合并成「结束后再来一次」，避免事件堆积时把 IPC 打爆。
+  let syncInFlight = false;
+  let syncQueued = false;
   const sync = async () => {
-    const s = await guard("读取状态", api.getState);
-    if (s) snap = s;
+    if (syncInFlight) {
+      syncQueued = true;
+      return;
+    }
+    syncInFlight = true;
+    try {
+      do {
+        syncQueued = false;
+        const s = await quietly("读取状态", api.getState);
+        if (s) snap = s;
+      } while (syncQueued);
+    } finally {
+      syncInFlight = false;
+    }
   };
 
   async function scan() {
@@ -114,11 +144,6 @@
     await api.setEqLevel(level);
     await sync();
   });
-  // 需求 9：LDAC 档位（0x49）。改完等一次回包再同步，界面显示的值以设备为准。
-  const setLdac = (mode: number) => guard("设置 LDAC 档位", async () => {
-    await api.setLdacMode(mode);
-    await sync();
-  });
   const setTimer = (m: number) => guard("设置定时关机", async () => {
     await api.setTimeOff(m);
     await sync();
@@ -160,15 +185,6 @@
     await api.shutdownDevice();
     await disconnect();
   });
-
-  // Windows 侧 LDAC 取证：系统版本/第三方驱动/端点格式。连接后端点才有意义，所以连上也刷一次。
-  async function refreshStack() {
-    try {
-      stack = await api.getLdacStack();
-    } catch (e) {
-      error = `读取 Windows 音频栈失败：${String(e)}`;
-    }
-  }
 
   /**
    * 读系统侧 A2DP 能力（编码集合 + 端点采样率）。
@@ -340,10 +356,13 @@
   onMount(() => {
     const unlisteners: Array<() => void> = [];
     void (async () => {
-      unlisteners.push(await api.onStateChanged(() => void sync()));
-      // 端点格式只在连上后才有意义；每次状态变化顺手刷一次（本地注册表读取，开销很小）。
-      unlisteners.push(await api.onStateChanged(() => void refreshStack()));
-      unlisteners.push(await api.onStateChanged(() => void refreshCodec()));
+      // 一次状态事件只做一轮同步：以前三个监听器各自 invoke，每 300 ms 打三次 IPC。
+      unlisteners.push(
+        await api.onStateChanged(() => {
+          void sync();
+          if (isAndroid) void refreshCodec();
+        }),
+      );
       unlisteners.push(await api.onDeviceDisconnected(() => void sync()));
       unlisteners.push(await api.onBleError((m) => (error = `蓝牙：${m}`)));
       unlisteners.push(await api.onAppError((m) => (error = m)));
@@ -352,15 +371,25 @@
       // 倒计时到点：后端已发软关机，这里只同步状态并提示用户。
       unlisteners.push(await api.onCountdownFired(() => { error = null; void sync(); }));
       await sync();
-      await refreshStack();
-      await refreshCodec();
+      if (isAndroid) await refreshCodec();
       if (!isAndroid) {
         await refreshMedia();
-        const mediaTimer = setInterval(() => void refreshMedia(), 3000);
+        // 窗口不可见（最小化/被遮住）时不必轮询：每次读都要起一次 WinRT 会话查询。
+        const mediaTimer = setInterval(() => {
+          if (document.visibilityState === "visible") void refreshMedia();
+        }, 3000);
         unlisteners.push(() => clearInterval(mediaTimer));
+        const onVisible = () => {
+          if (document.visibilityState === "visible") void refreshMedia();
+        };
+        document.addEventListener("visibilitychange", onVisible);
+        unlisteners.push(() => document.removeEventListener("visibilitychange", onVisible));
       }
       preset = await api.getPreset();
       settings = await api.getSettings();
+      // 开机自启的真实状态在注册表里，不在设置文件里：设置文件只记「用户想开」，
+      // 用户可能用别的工具删过 Run 项、或程序换了安装路径。启动时读一次，界面才不说谎。
+      launchStart = await api.launchAtStartupState();
       // 主题要在读到设置后立刻应用一次，否则冷启动会先闪一帧默认深色（浅色用户可见）。
       applyTheme(settings.theme);
       // 跟随系统时系统主题变了要跟着变；非 system 档这个监听无副作用。
@@ -392,11 +421,9 @@
 {:else}
   <MainView
     {snap}
-    {stack}
     {codec}
     {media}
     onmediacontrol={controlMedia}
-    onrefreshstack={() => void refreshStack()}
     onopensettings={() => void openSettings()}
     onopenbluetooth={() => void openBluetooth()}
     {myDevices}
@@ -417,7 +444,6 @@
     ondisconnect={disconnect}
     onsetanc={setAnc}
     onseteq={setEq}
-    onsetldac={setLdac}
     onsettimer={setTimer}
     oncanceltimer={cancelTimer}
     onsetcountdown={setCountdown}

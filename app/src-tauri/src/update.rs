@@ -207,7 +207,18 @@ fn hide_window(_cmd: &mut std::process::Command) {}
 fn curl_get(url: &str) -> Result<String, String> {
     require_https(url)?;
     let mut cmd = std::process::Command::new("curl.exe");
-    cmd.args(["-sS", "--fail", "--max-time", "20", "-L", url]);
+    // `--proto-redir =https` 是安全闸门：只校验初始 URL 的协议不够，
+    // 服务器完全可以 302 到 http:// 再下发一份可被中间人改写的清单。
+    cmd.args([
+        "-sS",
+        "--fail",
+        "--max-time",
+        "20",
+        "-L",
+        "--proto-redir",
+        "=https",
+        url,
+    ]);
     hide_window(&mut cmd);
     let out = cmd
         .output()
@@ -233,7 +244,12 @@ pub async fn check(feed: &str, current: &str) -> Result<Option<AvailableUpdate>,
         return Ok(None);
     }
     require_https(feed)?;
-    let body = curl_get(feed)?;
+    // curl 是同步子进程（`Command::output()` 会一直阻塞到进程退出）：
+    // 直接在这个 async fn 里调用会把 Tauri 的异步工作线程卡住，界面跟着卡。
+    let feed_owned = feed.to_string();
+    let body = tokio::task::spawn_blocking(move || curl_get(&feed_owned))
+        .await
+        .map_err(|e| format!("拉取升级清单的任务失败：{e}"))??;
     // 两种渠道共用一条检查路径：GitHub Release API，或自建 JSON 清单。
     let manifest = if looks_like_github_release(&body) {
         parse_github_release(&body)?
@@ -264,7 +280,16 @@ pub async fn check(feed: &str, current: &str) -> Result<Option<AvailableUpdate>,
 #[cfg(windows)]
 fn download(url: &str, dest: &std::path::Path) -> Result<(), String> {
     let mut cmd = std::process::Command::new("curl.exe");
-    cmd.args(["-sS", "--fail", "--max-time", "600", "-L", "-o"]);
+    cmd.args([
+        "-sS",
+        "--fail",
+        "--max-time",
+        "600",
+        "-L",
+        "--proto-redir",
+        "=https",
+        "-o",
+    ]);
     cmd.arg(dest);
     cmd.arg(url);
     hide_window(&mut cmd);
@@ -342,14 +367,31 @@ pub async fn download_and_install(
             .map_err(|e| format!("删除上一次残留的安装包失败：{e}"))?;
     }
 
-    download(url, &dest)?;
-    let actual = file_sha256(&dest)?;
-    if actual != expected {
+    // 下载和算 sha256 都是同步子进程（最多 10 分钟），必须挪出异步线程，
+    // 否则整个界面在下载期间无响应——用户会以为程序死了。
+    let url_owned = url.to_string();
+    let dest_owned = dest.clone();
+    tokio::task::spawn_blocking(move || {
+        download(&url_owned, &dest_owned)?;
+        file_sha256(&dest_owned)
+    })
+    .await
+    .map_err(|e| format!("下载安装包的任务失败：{e}"))?
+    .and_then(|actual| {
+        if actual == expected {
+            Ok(actual)
+        } else {
+            Err(format!(
+                "安装包校验失败（期望 {expected}，实际 {actual}），已删除未执行的下载文件"
+            ))
+        }
+    })
+    .map_err(|e| {
+        // 校验失败/下载失败都要把残留文件清掉：留在 temp 里下次会被当成「上一次残留」再删一次，
+        // 更重要的是别让人手工点开一个没校验过的安装包。
         let _ = std::fs::remove_file(&dest);
-        return Err(format!(
-            "安装包校验失败（期望 {expected}，实际 {actual}），已删除未执行的下载文件"
-        ));
-    }
+        e
+    })?;
 
     #[cfg(windows)]
     {

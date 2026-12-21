@@ -39,6 +39,9 @@ pub fn apply(enabled: bool) -> Result<(), String> {
 
 /// 当前是否已设置开机自启（读注册表，而不是读我们自己的配置文件——
 /// 后者可能与真实状态不一致，用户可能用别的工具删掉了这个值）。
+///
+/// 只看「值存在」是不够的：程序换过安装目录、或旧版本写的是另一个 exe 路径时，
+/// 值仍然在、开机却启动不了。所以这里比对路径，指向别的程序就当没开。
 #[cfg(windows)]
 pub fn is_enabled() -> bool {
     use winreg::enums::HKEY_CURRENT_USER;
@@ -51,7 +54,15 @@ pub fn is_enabled() -> bool {
     let Ok(key) = hkcu.open_subkey(RUN_KEY) else {
         return false;
     };
-    key.get_value::<String, _>(VALUE_NAME).is_ok()
+    let Ok(raw) = key.get_value::<String, _>(VALUE_NAME) else {
+        return false;
+    };
+    let recorded = raw.trim().trim_matches('"');
+    let Ok(current) = std::env::current_exe() else {
+        // 读不到自己路径时只能退化成「值存在即认为开着」，不谎报关闭。
+        return true;
+    };
+    recorded.eq_ignore_ascii_case(&current.display().to_string())
 }
 
 #[cfg(not(windows))]
