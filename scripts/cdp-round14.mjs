@@ -141,7 +141,7 @@ check(
 );
 
 const ancNames = await evalJs(`(() => {
-  const sec = [...document.querySelectorAll('section.card')].find(s => s.textContent.includes('降噪模式'));
+  const sec = [...document.querySelectorAll('section.card')].find(s => s.querySelector('h2')?.textContent.trim().startsWith('模式'));
   return sec ? [...sec.querySelectorAll('button.pill')].map(b => b.textContent.trim()) : null;
 })()`);
 check('③ 组 13 第 3 档显示「环境声模式」', Array.isArray(ancNames) && ancNames.includes('环境声模式'), JSON.stringify(ancNames));
@@ -151,7 +151,7 @@ if (state.connected && Array.isArray(ancNames) && ancNames.includes('人声增�
   // ④ 人声增强：预设开着锁定时点它也必须留得住（锁定目标跟着改）
   const before = await inv('get_state');
   await evalJs(`(() => {
-    const sec = [...document.querySelectorAll('section.card')].find(s => s.textContent.includes('降噪模式'));
+    const sec = [...document.querySelectorAll('section.card')].find(s => s.querySelector('h2')?.textContent.trim().startsWith('模式'));
     [...sec.querySelectorAll('button.pill')].find(b => b.textContent.trim() === '人声增强').click();
   })()`);
   await sleep(3500);

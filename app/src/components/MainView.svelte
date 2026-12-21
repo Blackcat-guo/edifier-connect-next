@@ -239,7 +239,14 @@
     class="drag-bar flex items-center justify-between border-b border-[var(--line)] px-5 py-3"
     data-tauri-drag-region
   >
-    <div class="flex items-baseline gap-3" data-tauri-drag-region>
+    <div class="flex items-center gap-3" data-tauri-drag-region>
+      <img
+        src="/logo.svg"
+        alt=""
+        aria-hidden="true"
+        class="h-7 w-7 shrink-0 rounded-[7px]"
+        data-tauri-drag-region
+      />
       <span class="glow-title toolbar-title" data-tauri-drag-region>EDIFIER Connect</span>
       <span class="text-[11px] text-[var(--text-dim)]" data-tauri-drag-region>Next · 0.1.0</span>
     </div>
@@ -446,6 +453,11 @@
           <div class="mt-1.5 text-[11px] text-[var(--text-dim)]">
             {snap.dialectV2 ? "协议 v2（appCode 分帧）" : "协议 v1"} · ANC 组号 {snap.ancGroup ?? "未知"}
           </div>
+          <!-- 当前模式/音效常显（用户 2026-12-21 第 5 条）：切档后 snap 立刻更新，这里跟着变。 -->
+          <div class="mt-2 flex flex-wrap items-center gap-2">
+            <span id="cur-anc" class="meta-chip">模式 · {snap.ancName ?? "—"}</span>
+            <span id="cur-eq" class="meta-chip">音效 · {snap.eqName ?? "—"}</span>
+          </div>
           {#if snap.twsLeft !== null || snap.twsRight !== null || snap.boxBattery !== null}
             <div class="mt-3 flex flex-wrap gap-2 text-[11px] text-[var(--text-dim)]">
               <span class="meta-chip">左 {pct(snap.twsLeft)}</span>
@@ -456,25 +468,23 @@
         </div>
       </section>
 
-      <!-- 降噪 -->
-      <section class="card mb-4 px-5 py-4 sm:px-6 sm:py-5">
+      <!-- 降噪（能力位 supportsAnc 为 false 时整卡不出现：用户 2026-12-21 第 2 条「不支持的功能直接移除」） -->
+      {#if snap.supportsAnc}
+        <section class="card mb-4 px-5 py-4 sm:px-6 sm:py-5">
         <div class="mb-2 flex items-center justify-between">
           <h2 class="section-title text-[15px] font-semibold tracking-[-0.01em]">
-            降噪模式
+            模式
             <span class="ml-2 text-[11px] font-normal text-[var(--text-dim)]">
               当前：{snap.ancName ?? (snap.ancLevel === null ? "未知" : "档位 " + snap.ancLevel)}
             </span>
           </h2>
-          {#if !snap.supportsAnc}
-            <span class="text-[11px] text-[var(--warn)]">该型号未报告支持降噪</span>
-          {/if}
         </div>
         <div class="flex flex-wrap gap-2">
           {#each snap.ancModes as mode (mode.level)}
             <button
               class="pill"
               class:active={snap.ancLevel === mode.level}
-              disabled={busy || !snap.supportsAnc}
+              disabled={busy}
               onclick={() => onsetanc(mode.level, mode.adjustableGain ? ancGain : null)}
             >
               {mode.name}
@@ -501,7 +511,8 @@
         <p class="hidden-noise mt-2">
           档位名取自官方组表（组 {snap.ancGroup ?? "?"}），只列出该组真实支持的档位。
         </p>
-      </section>
+        </section>
+      {/if}
 
       <!-- 音效 -->
       <section class="card mb-4 px-5 py-4 sm:px-6 sm:py-5">
@@ -526,32 +537,21 @@
       </section>
 
       <!-- 游戏/低延迟 + 风噪（只在设备自报的能力位为真时出现） -->
-      {#if snap.supportsGameMode || snap.supportsWindNoise}
+      {#if snap.supportsWindNoise || (snap.supportsGameMode && snap.gameGroup === 0)}
         <section class="card mb-4 px-5 py-4 sm:px-6 sm:py-5">
           <h2 class="section-title mb-3 text-[15px] font-semibold tracking-[-0.01em]">游戏与风噪</h2>
           <div class="flex flex-col gap-2">
-            {#if snap.supportsGameMode}
-              {#if snap.gameGroup === null}
-                <div class="flex items-center justify-between text-[13px]">
-                  <span>游戏模式（低延迟）</span>
-                  <span class="text-[11px] text-[var(--text-dim)]">正在读取设备状态…</span>
-                </div>
-              {:else if snap.gameGroup !== 0}
-                <div class="text-[12px] leading-relaxed text-[var(--text-dim)]">
-                  游戏模式：该机型使用场景模式组 {snap.gameGroup}，当前版本还没有这张场景表，未提供切换。
-                </div>
-              {:else}
-                <label class="settings-row flex min-h-9 items-center justify-between gap-4 text-[13px]">
-                  <span>游戏模式（低延迟）</span>
-                  <input
-                    id="chk-game-mode"
-                    type="checkbox"
-                    checked={snap.gameOn ?? false}
-                    disabled={busy || snap.gameOn === null}
-                    onchange={(e) => onsetgamemode(e.currentTarget.checked)}
-                  />
-                </label>
-              {/if}
+            {#if snap.supportsGameMode && snap.gameGroup === 0}
+              <label class="settings-row flex min-h-9 items-center justify-between gap-4 text-[13px]">
+                <span>游戏模式（低延迟）</span>
+                <input
+                  id="chk-game-mode"
+                  type="checkbox"
+                  checked={snap.gameOn ?? false}
+                  disabled={busy || snap.gameOn === null}
+                  onchange={(e) => onsetgamemode(e.currentTarget.checked)}
+                />
+              </label>
             {/if}
             {#if snap.supportsWindNoise}
               <label class="settings-row flex min-h-9 items-center justify-between gap-4 text-[13px]">
@@ -592,9 +592,10 @@
         </div>
       </section>
 
-      <!-- 开机预设（需求 5） -->
+      <!-- 开机预设（需求 5）。用户 2026-12-21 第 6 条：原来降噪 + 音效 8 个 pill 挤在一行，
+           现在拆成「降噪档位」「音效预设」两组、各占一行，间距放宽。 -->
       <section class="card mb-4 px-5 py-4 sm:px-6 sm:py-5">
-        <div class="mb-2 flex items-center justify-between">
+        <div class="mb-3 flex items-center justify-between">
           <h2 class="section-title text-[15px] font-semibold tracking-[-0.01em]">开机预设</h2>
           <label class="flex items-center gap-2 text-[12px] text-[var(--text-dim)]">
             <input
@@ -605,29 +606,39 @@
             启用
           </label>
         </div>
-        <div class="flex flex-wrap items-center gap-2">
-          <span class="text-[12px] text-[var(--text-dim)]">降噪</span>
-          {#each presetAncOptions as mode (mode.level)}
-            <button
-              class="pill"
-              class:active={preset.ancLevel === mode.level}
-              disabled={!preset.enabled}
-              onclick={() => onsavepreset({ ...preset, ancLevel: mode.level })}
-            >
-              {mode.name}
-            </button>
-          {/each}
-          <span class="text-[12px] text-[var(--text-dim)]">音效</span>
-          {#each presetEqOptions as p (p.level)}
-            <button
-              class="pill"
-              class:active={preset.eqLevel === p.level}
-              disabled={!preset.enabled}
-              onclick={() => onsavepreset({ ...preset, eqLevel: p.level })}
-            >
-              {p.name}
-            </button>
-          {/each}
+        <div class="flex flex-col gap-3">
+          <div>
+            <div class="mb-1.5 text-[12px] text-[var(--text-dim)]">降噪档位</div>
+            <div class="flex flex-wrap gap-2">
+              {#each presetAncOptions as mode (mode.level)}
+                <button
+                  class="pill"
+                  class:active={preset.ancLevel === mode.level}
+                  disabled={!preset.enabled}
+                  onclick={() => onsavepreset({ ...preset, ancLevel: mode.level })}
+                >
+                  {mode.name}
+                </button>
+              {/each}
+            </div>
+          </div>
+          <div class="border-t border-[var(--line)]"></div>
+          <div>
+            <div class="mb-1.5 text-[12px] text-[var(--text-dim)]">音效预设</div>
+            <div class="flex flex-wrap gap-2">
+              {#each presetEqOptions as p (p.level)}
+                <button
+                  class="pill"
+                  class:active={preset.eqLevel === p.level}
+                  disabled={!preset.enabled}
+                  onclick={() => onsavepreset({ ...preset, eqLevel: p.level })}
+                >
+                  {p.name}
+                </button>
+              {/each}
+            </div>
+          </div>
+          <div class="border-t border-[var(--line)]"></div>
         </div>
         <label class="mt-3 flex items-center gap-2 text-[12px]">
           <input
@@ -644,8 +655,9 @@
         </p>
       </section>
 
-      <!-- 定时关机 -->
-      <section class="card mb-4 px-5 py-4 sm:px-6 sm:py-5">
+      <!-- 定时关机（能力位 timer_shutdown=false → 整卡不出现：用户 2026-12-21 第 2 条） -->
+      {#if snap.supportsTimerShutdown}
+        <section class="card mb-4 px-5 py-4 sm:px-6 sm:py-5">
         <div class="mb-2 flex items-center justify-between">
           <h2 class="section-title text-[15px] font-semibold tracking-[-0.01em]">定时关机</h2>
           <span class="text-[12px] text-[var(--text-dim)]">
@@ -661,26 +673,23 @@
             bind:value={timerInput}
             aria-label="定时关机分钟数"
           />
-          <button class="btn" onclick={() => onsettimer(timerInput)} disabled={busy || !snap.supportsTimerShutdown}>
+          <button class="btn" onclick={() => onsettimer(timerInput)} disabled={busy}>
             设置
           </button>
           <button
             class="btn"
             onclick={oncanceltimer}
-            disabled={busy || !snap.supportsTimerShutdown || snap.timeOffMinutes === null}
+            disabled={busy || snap.timeOffMinutes === null}
           >
             取消
           </button>
-          {#if !snap.supportsTimerShutdown}
-            <span class="text-[11px] text-[var(--warn)]">
-              该型号未报告支持定时关机（能力位 timer_shutdown=false），按钮已禁用
-            </span>
-          {/if}
         </div>
-      </section>
+        </section>
+      {/if}
 
-      <!-- 倒计时关机（软件实现）：本机计时，到点发 0xCE -->
-      <section class="card mb-4 px-5 py-4 sm:px-6 sm:py-5">
+      <!-- 倒计时关机（软件实现）：本机计时，到点发 0xCE；能力位 supportsShutdown=false → 整卡不出现 -->
+      {#if snap.supportsShutdown}
+        <section class="card mb-4 px-5 py-4 sm:px-6 sm:py-5">
         <div class="mb-2 flex items-center justify-between">
           <h2 class="section-title text-[15px] font-semibold tracking-[-0.01em]">倒计时关机</h2>
           <span class="text-[12px] text-[var(--text-dim)]">
@@ -696,7 +705,7 @@
             bind:value={countdownInput}
             aria-label="倒计时分钟数"
           />
-          <button id="btn-countdown" class="btn" onclick={() => onsetcountdown(countdownInput)} disabled={busy || !snap.connected || !snap.supportsShutdown}>
+          <button id="btn-countdown" class="btn" onclick={() => onsetcountdown(countdownInput)} disabled={busy || !snap.connected}>
             开始倒计时
           </button>
           <button class="btn" onclick={oncancelcountdown} disabled={busy || snap.countdownSecs === null}>取消</button>
@@ -707,62 +716,48 @@
             id="btn-shutdown"
             class="btn btn-danger"
             onclick={onshutdown}
-            disabled={busy || !snap.connected || !snap.supportsShutdown}
-            title={snap.supportsShutdown ? "向耳机发送 0xCE 立即关机" : "该机型未声明支持直接关机（0xD8 字节 10 bit0=false）"}
+            disabled={busy || !snap.connected}
+            title="向耳机发送 0xCE 立即关机"
           >
             立即关机
           </button>
         </div>
-        {#if !snap.supportsShutdown}
-          <!-- 到点要发 0xCE，而 0xCE 的开关是 is_support_shutdown（字节 10 bit0），
-               不是定时关机位。没有这一位就只会清计时、关不了机，所以先禁用。 -->
-          <p class="mt-2 text-[11px] text-[var(--warn)]">
-            该型号未声明支持直接关机（0xD8 字节 10 bit0=false），到点只能清计时、关不了机，按钮已禁用。
-          </p>
-        {:else}
-          <p class="hidden-noise mt-2">
-            由本机计时，到点发软关机命令（0xCE）。设备自带的定时关单位未确证，所以这条走客户端实现。
-          </p>
-        {/if}
-      </section>
+        <p class="hidden-noise mt-2">
+          由本机计时，到点发软关机命令（0xCE）。设备自带的定时关单位未确证，所以这条走客户端实现。
+        </p>
+        </section>
+      {/if}
 
-      <!-- 开关 -->
-      <section class="card mb-4 px-5 py-4 sm:px-6 sm:py-5">
-        <h2 class="section-title mb-3 text-[15px] font-semibold tracking-[-0.01em]">功能开关</h2>
-        <div class="flex flex-col gap-2">
-          <label class="settings-row flex min-h-9 items-center justify-between gap-4 text-[13px]">
-            <span>
-              入耳检测
-              {#if !snap.supportsInEar}
-                <!-- 灰掉必须给理由：否则用户会以为是自己点不动，而不是设备不支持。 -->
-                <span class="ml-1 text-[11px] text-[var(--text-dim)]">（该机型未声明支持）</span>
-              {/if}
-            </span>
-            <input
-              type="checkbox"
-              checked={snap.inEarOn ?? false}
-              disabled={busy || !snap.supportsInEar}
-              onchange={(e) => ontoggleinear(e.currentTarget.checked)}
-            />
-          </label>
-          <label class="settings-row flex min-h-9 items-center justify-between gap-4 text-[13px]">
-            <span>
-              双设备连接
-              {#if !snap.supportsOneToTwo}
-                <!-- 能力位 0xD8[20] bit7 为 false：本机 W820NB 就是这种，
-                     旧版仍给出开关，按下去设备根本不响应。 -->
-                <span class="ml-1 text-[11px] text-[var(--text-dim)]">（该机型未声明支持）</span>
-              {/if}
-            </span>
-            <input
-              type="checkbox"
-              checked={snap.oneToTwoOn ?? false}
-              disabled={busy || !snap.supportsOneToTwo}
-              onchange={(e) => ontoggleonetotwo(e.currentTarget.checked)}
-            />
-          </label>
-        </div>
-      </section>
+      <!-- 开关（能力位为 false 的功能整项不显示：用户 2026-12-21 第 2 条「不支持的功能直接移除」） -->
+      {#if snap.supportsInEar || snap.supportsOneToTwo}
+        <section class="card mb-4 px-5 py-4 sm:px-6 sm:py-5">
+          <h2 class="section-title mb-3 text-[15px] font-semibold tracking-[-0.01em]">功能开关</h2>
+          <div class="flex flex-col gap-2">
+            {#if snap.supportsInEar}
+              <label class="settings-row flex min-h-9 items-center justify-between gap-4 text-[13px]">
+                <span>入耳检测</span>
+                <input
+                  type="checkbox"
+                  checked={snap.inEarOn ?? false}
+                  disabled={busy}
+                  onchange={(e) => ontoggleinear(e.currentTarget.checked)}
+                />
+              </label>
+            {/if}
+            {#if snap.supportsOneToTwo}
+              <label class="settings-row flex min-h-9 items-center justify-between gap-4 text-[13px]">
+                <span>双设备连接</span>
+                <input
+                  type="checkbox"
+                  checked={snap.oneToTwoOn ?? false}
+                  disabled={busy}
+                  onchange={(e) => ontoggleonetotwo(e.currentTarget.checked)}
+                />
+              </label>
+            {/if}
+          </div>
+        </section>
+      {/if}
 
       <!-- 解码与采样率：只报系统音频端点的事实。
            协议侧 0x91/0x48 已不再查询（Windows 无法改变系统编码，读了也没有消费方），

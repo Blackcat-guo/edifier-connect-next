@@ -106,7 +106,7 @@ const text = String((await evalJs('document.body.innerText')) ?? '');
 check('UI 出现游戏模式开关', text.includes('游戏模式（低延迟）'));
 check('UI 出现设备名', text.includes(st?.deviceName ?? '__never__'));
 check('UI 出现固件版本', text.includes(st?.firmwareVersion ?? '__never__'));
-check('UI 标出双设备不支持', text.includes('双设备连接') && text.includes('（该机型未声明支持）'));
+check('UI 不再显示双设备连接（不支持项已移除）', !text.includes('双设备连接') && !text.includes('该机型未声明支持'));
 
 const before = await evalJs(
   `(() => { const el = document.querySelector('#chk-game-mode'); return el ? { disabled: el.disabled, checked: el.checked } : null; })()`

@@ -32,7 +32,7 @@
   const pct = (v: number | null) => (v === null ? "--" : `${v}%`);
   const isAndroid = /Android/i.test(navigator.userAgent);
 
-  // 三档预设尺寸（用户 2026-12-21 第 5 条）：紧凑 / 标准 / 宽松。
+  // 三档预设尺寸：紧凑 / 标准 / 宽松。
   // 只提供几档而不是自由拖拽，是因为悬浮窗没有边框，拖拽边角在透明窗口上很难命中。
   const SIZES = [
     { key: "s", label: "紧凑", w: 300, h: 168 },
@@ -50,8 +50,31 @@
     onfloatsize(n.w, n.h);
   };
 
-  // 电量环几何：跟着窗口尺寸走，紧凑档也不能把小环挤变形。
-  const ring = $derived(floatingHeight >= 210 ? 64 : floatingHeight >= 175 ? 54 : 46);
+  // 真实可视尺寸：窗口 set_size 之后立刻由 resize 事件反映，布局下一帧就按新尺寸重排。
+  // 不读 settings 里的目标值——它要等 set_floating_size 的 Promise 回来才变，会慢一拍。
+  let vw = $state(typeof window !== "undefined" ? window.innerWidth : 320);
+  let vh = $state(typeof window !== "undefined" ? window.innerHeight : 184);
+  $effect(() => {
+    const onResize = () => {
+      vw = window.innerWidth;
+      vh = window.innerHeight;
+    };
+    window.addEventListener("resize", onResize);
+    onResize();
+    return () => window.removeEventListener("resize", onResize);
+  });
+
+  // 三档密度完全由实测高度决定（168 / 184 / 236）：字号、环径、间距、按钮尺寸一起变。
+  // 320 宽下原来的固定字号太挤（用户 2026-12-21 第 1 条），这一版让每个档位都留出呼吸感。
+  const tier = $derived(vh >= 220 ? "l" : vh >= 175 ? "m" : "s");
+  const D = $derived(
+    tier === "l"
+      ? { ring: 68, ringText: 16, model: 14, status: 11, pill: 12, padX: 16, padTop: 10, padBottom: 12, gap: 8, pillGap: 6, btn: 22, btnFont: 12, media: 11, foot: 11, pillPad: "4px 10px" }
+      : tier === "m"
+        ? { ring: 50, ringText: 13, model: 12, status: 10, pill: 11, padX: 12, padTop: 6, padBottom: 8, gap: 6, pillGap: 4, btn: 18, btnFont: 10, media: 10, foot: 10, pillPad: "2px 8px" }
+        : { ring: 38, ringText: 11, model: 11, status: 10, pill: 10, padX: 10, padTop: 4, padBottom: 6, gap: 4, pillGap: 3, btn: 16, btnFont: 9, media: 10, foot: 10, pillPad: "1px 6px" },
+  );
+  const pillStyle = $derived(`padding: ${D.pillPad}; font-size: ${D.pill}px;`);
 
   const close = async () => {
     try {
@@ -64,28 +87,38 @@
   const toMain = () => onwindowmode("main");
 </script>
 
-<div class="floating-root flex h-full flex-col gap-1.5 px-3 pb-2.5 pt-2">
+<div
+  class="floating-root flex h-full flex-col"
+  data-tier={tier}
+  data-vh={vh}
+  style="gap:{D.gap}px; padding:{D.padTop}px {D.padX}px {D.padBottom}px;"
+>
   <div class="drag-bar flex items-center justify-between gap-2" data-tauri-drag-region>
-    <span class="glow-title text-[12px] font-semibold tracking-[-0.01em]" data-tauri-drag-region
-      >EDIFIER</span
+    <span
+      class="glow-title font-semibold tracking-[-0.01em]"
+      style="font-size:{D.model}px"
+      data-tauri-drag-region>EDIFIER</span
     >
-    <span class="flex items-center gap-1">
+    <span class="flex items-center" style="gap:{Math.max(2, D.pillGap - 1)}px">
       <button
         id="btn-float-size"
-        class="winbtn !h-[18px] !w-[18px] text-[10px]"
+        class="winbtn"
+        style="height:{D.btn}px; width:{D.btn}px; font-size:{D.btnFont}px"
         title={`切换迷你窗大小（当前：${SIZES[sizeIndex].label}）`}
         aria-label="切换迷你窗大小"
         onclick={nextSize}>⤢</button
       >
       <button
         id="btn-to-main"
-        class="winbtn !h-[18px] !w-[18px] text-[10px]"
+        class="winbtn"
+        style="height:{D.btn}px; width:{D.btn}px; font-size:{D.btnFont}px"
         title="回到主窗口"
         aria-label="回到主窗口"
         onclick={toMain}>▢</button
       >
       <button
-        class="winbtn winbtn-close !h-[18px] !w-[18px]"
+        class="winbtn winbtn-close"
+        style="height:{D.btn}px; width:{D.btn}px; font-size:{D.btnFont}px"
         title="关闭迷你窗口"
         aria-label="关闭迷你窗口"
         onclick={close}>✕</button
@@ -94,35 +127,37 @@
   </div>
 
   <!-- 电量环 + 型号/状态（用户 2026-12-21 第 6 条：要用圆环显示电量） -->
-  <div class="flex items-center gap-2.5">
+  <div class="flex items-center" style="gap:{D.gap + 2}px">
     <div
       class="grid shrink-0 place-items-center rounded-full"
-      style="width:{ring}px; height:{ring}px; background: conic-gradient(var(--accent) {snap.connected
+      style="width:{D.ring}px; height:{D.ring}px; background: conic-gradient(var(--accent) {snap.connected
         ? (snap.batteryPercent ?? 0)
         : 0}%, var(--range-track) 0);"
       aria-label="电量"
     >
       <div
         class="grid place-items-center rounded-full bg-[var(--bg-1)]"
-        style="width:{ring - 10}px; height:{ring - 10}px;"
+        style="width:{D.ring - (tier === 's' ? 8 : 10)}px; height:{D.ring - (tier === 's' ? 8 : 10)}px;"
       >
         <div class="text-center leading-none">
-          <div class="num text-[13px] font-semibold tracking-[-0.02em]">
+          <div class="num font-semibold tracking-[-0.02em]" style="font-size:{D.ringText}px">
             {snap.connected ? pct(snap.batteryPercent) : "--"}
           </div>
           {#if snap.charging}
-            <div class="mt-0.5 text-[8px] text-[var(--accent)]">充电</div>
+            <div class="mt-0.5 text-[var(--accent)]" style="font-size:{Math.max(8, D.status - 2)}px">充电</div>
           {/if}
         </div>
       </div>
     </div>
     <div class="min-w-0 flex-1">
-      <div class="truncate text-[12px] font-semibold tracking-[-0.01em]">
+      <div class="truncate font-semibold tracking-[-0.01em]" style="font-size:{D.model}px">
         {snap.connected ? (snap.model ?? "已连接") : "未连接耳机"}
       </div>
-      <div class="mt-0.5 truncate text-[10px] text-[var(--text-dim)]">
+      <div class="mt-0.5 truncate text-[var(--text-dim)]" style="font-size:{D.status}px">
         {#if snap.connected}
-          降噪 {snap.ancName ?? "—"} · 音效 {snap.eqName ?? "—"}
+          <span id="float-cur-anc">模式 {snap.ancName ?? "—"}</span>
+          <span class="mx-1">·</span>
+          <span id="float-cur-eq">音效 {snap.eqName ?? "—"}</span>
         {:else}
           切到主窗口连接
         {/if}
@@ -131,10 +166,11 @@
   </div>
 
   <!-- 系统媒体（Windows SMTC）：迷你窗口里直接放上一首/播放/下一首 -->
-  <div class="flex items-center gap-1 text-[10px] text-[var(--text-dim)]" aria-label="媒体播放控制">
+  <div class="flex items-center" style="gap:{Math.max(2, D.pillGap - 1)}px" aria-label="媒体播放控制">
     <button
       id="btn-float-media-prev"
-      class="pill !px-1.5 !py-0 text-[10px]"
+      class="pill"
+      style="padding:0 5px; font-size:{D.media}px"
       title="上一首"
       aria-label="上一首"
       disabled={busy || !media?.available || !media.canPrev}
@@ -142,7 +178,8 @@
     >
     <button
       id="btn-float-media-toggle"
-      class="pill !px-1.5 !py-0 text-[10px]"
+      class="pill"
+      style="padding:0 5px; font-size:{D.media}px"
       title={media?.playing ? "暂停" : "播放"}
       aria-label={media?.playing ? "暂停" : "播放"}
       disabled={busy || !media?.available || (!media.canPlay && !media.canPause)}
@@ -150,13 +187,14 @@
     >
     <button
       id="btn-float-media-next"
-      class="pill !px-1.5 !py-0 text-[10px]"
+      class="pill"
+      style="padding:0 5px; font-size:{D.media}px"
       title="下一首"
       aria-label="下一首"
       disabled={busy || !media?.available || !media.canNext}
       onclick={() => onmediacontrol("next")}>⏭</button
     >
-    <span class="min-w-0 flex-1 truncate" title={media?.title ?? ""}>
+    <span class="min-w-0 flex-1 truncate" style="font-size:{D.media}px" title={media?.title ?? ""}>
       {#if media && media.available}
         {media.title ?? "未知标题"}{media.artist ? ` · ${media.artist}` : ""}
       {:else if isAndroid}
@@ -168,28 +206,32 @@
   </div>
 
   {#if snap.connected}
-    <div class="flex flex-wrap gap-1" role="group" aria-label="降噪模式">
-      {#each snap.ancModes as mode (mode.level)}
-        <button
-          class="pill !px-2 !py-0.5 text-[11px]"
-          class:active={snap.ancLevel === mode.level}
-          disabled={busy || !snap.supportsAnc}
-          onclick={() => onsetanc(mode.level, mode.adjustableGain ? 16 : null)}
-          >{mode.name}</button
-        >
-      {/each}
-    </div>
-    <div class="flex flex-wrap gap-1" role="group" aria-label="音效预设">
+    {#if snap.supportsAnc}
+      <div class="flex flex-wrap" style="gap:{D.pillGap}px" role="group" aria-label="模式">
+        {#each snap.ancModes as mode (mode.level)}
+          <button
+            class="pill"
+            style={pillStyle}
+            class:active={snap.ancLevel === mode.level}
+            disabled={busy}
+            onclick={() => onsetanc(mode.level, mode.adjustableGain ? 16 : null)}
+            >{mode.name}</button
+          >
+        {/each}
+      </div>
+    {/if}
+    <div class="flex flex-wrap" style="gap:{D.pillGap}px" role="group" aria-label="音效预设">
       {#each snap.eqPresets as p (p.level)}
         <button
-          class="pill !px-2 !py-0.5 text-[11px]"
+          class="pill"
+          style={pillStyle}
           class:active={snap.eqLevel === p.level}
           disabled={busy}
           onclick={() => onseteq(p.level)}>{p.name}</button
         >
       {/each}
     </div>
-    <div class="mt-auto flex items-center justify-between text-[10px] text-[var(--text-dim)]">
+    <div class="mt-auto flex items-center justify-between text-[var(--text-dim)]" style="font-size:{D.foot}px">
       <span class="truncate" title={snap.audioDevice ?? ""}>
         {snap.wiredUsb ? "USB 音频" : "蓝牙音频"}
       </span>

@@ -59,7 +59,7 @@ jobs:
         run: cargo test --locked -p edifier-core
 
   windows:
-    name: Windows x64 installer
+    name: Windows x64 executable
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -96,15 +96,15 @@ jobs:
       - name: Test application layer
         run: cargo test --locked -p edifier-connect-next
 
-      - name: Build MSI installer
+      - name: Build Windows executable
         run: pnpm --dir app tauri build --ci
 
-      - name: Upload Windows installer
+      - name: Upload Windows executable
         uses: actions/upload-artifact@v4
         with:
           name: edifier-connect-next-windows-x64
           path: |
-            target/release/bundle/msi/*.msi
-            app/src-tauri/target/release/bundle/msi/*.msi
+            target/release/edifier-connect-next.exe
+            app/src-tauri/target/release/edifier-connect-next.exe
           if-no-files-found: error
           retention-days: 30

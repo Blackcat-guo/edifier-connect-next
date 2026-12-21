@@ -552,3 +552,33 @@ pnpm tauri android build --apk --debug --target aarch64
 2. 升级渠道顺利路径（真清单 + 真安装包 → 下载 → sha256 → 启动安装器）未端到端验证。
 3. 托盘原生菜单点按仍未做 UI 自动化。
 4. Android 版按用户要求推迟（「我到时候会叫你做安卓app」）。
+
+## 16. 2026-12-21 第三轮：用户 8 条反馈（迷你窗重排 / 不支持项移除 / 免安装单文件 / 新 logo）
+
+| # | 反馈 | 改法 | 位置 |
+|---|---|---|---|
+| 1 | 迷你窗切换大小时布局与按键要实时重排 | 按 `window.innerWidth/innerHeight`（`$state` + `resize` 监听）派生 `tier`（`vh>=220` l / `>=175` m / 其余 s），三档密度表 `D` 同时驱动环径（68/50/38）、字号（16/13/11）、间距、pill 与按钮尺寸；根节点带 `data-tier`/`data-vh` | `FloatingView.svelte` |
+| 2 | 不支持的功能直接移除 | 能力位 false 的功能不再渲染（不置灰）：降噪卡 `{#if snap.supportsAnc}`；游戏与风噪卡条件改 `supportsWindNoise \|\| (supportsGameMode && gameGroup===0)`；定时关机卡 `{#if snap.supportsTimerShutdown}`；倒计时/立即关机卡 `{#if snap.supportsShutdown}`；功能开关卡 `{#if snap.supportsInEar \|\| snap.supportsOneToTwo}`。W820NB 上「功能开关」整卡消失；FloatingView 的 ANC 档位组同样门控 | `MainView.svelte`、`FloatingView.svelte` |
+| 3 | 只构建免安装单文件，不要安装程序 | `tauri.conf.json` bundle `active:false`、删 `targets:["msi"]`、icon 数组补 128@2x 与 256；`tauri build --ci` 只产 `target/release/edifier-connect-next.exe`（13,374,464 B），不再生成 MSI | `app/src-tauri/tauri.conf.json` |
+| 4 | 构建时推送 GitHub 由 CI 构建 | build.yml 的 job/step 改名 executable，upload path 改 `target/release/edifier-connect-next.exe`（保留 artifact 名与 `if-no-files-found: error`） | `.github/workflows/build.yml` |
+| 5 | 显示当前模式与音效、切换及时变 | hero 设备卡加 `#cur-anc` / `#cur-eq` meta-chip；FloatingView 加 `#float-cur-anc` / `#float-cur-eq`；实测点击→文本更新 176/183 ms。**用户纠正：文案写「模式」不写「降噪模式」**（「这应该是显示模式，不应该显示降噪」）——卡标题 `降噪模式`→`模式`、chip `降噪 · X`→`模式 · X`、迷你窗同样改 | `MainView.svelte`、`FloatingView.svelte` |
+| 6 | 开机预设卡排布过于紧凑 | 单行 8 个 pill 拆成「降噪档位」「音效预设」两组两行（两组间分隔线、`flex-wrap gap-2`），锁定 checkbox 与说明保留 | `MainView.svelte` |
+| 7 | 探索 LE Audio | **结论：该耳机不支持**。三层证据：产品库 W820NB 双金标（id 187）无任何 LE Audio/LC3 字段；官方 App 反编译源码 grep `LC3|LE Audio|LEAudio|isochronous` 无实现；`0xD8` 能力位表无 LE Audio 位（仅 `[22] bit0` HD 编码位且本机为 0）。Windows 侧走系统 A2DP（SBC/AAC） | 调研，无代码 |
+| 8 | 换软件 logo | Pillow 8× 超采样（1024）生成：蓝紫对角渐变圆角方 + 白色耳机字形 + 耳罩 accent 圆点。重写 `app/src-tauri/icons/{32x32,128x128,128x128@2x,256x256}.png` 与 `icon.ico`（多尺寸）；新增 `app/public/logo.svg`、`index.html` 挂 favicon、MainView 标题栏加 `<img src="/logo.svg" class="h-7 w-7 rounded-[7px]">` | `app/src-tauri/icons/*`、`app/public/logo.svg`、`index.html`、`MainView.svelte` |
+
+### 16.1 本轮门禁（实测）
+
+- `cargo test -p edifier-core` → 95 passed
+- `cargo test -p edifier-connect-next` → 48 passed, 1 ignored
+- `pnpm --dir app run check` → 0 errors 0 warnings
+- `pnpm --dir app tauri build --ci` → 只出 `target/release/edifier-connect-next.exe` 13,374,464 B（12:56:50）
+- CDP：`scripts/cdp-round15.mjs` **26/26**（本轮新增）、`cdp-round14.mjs` **26/26**、`cdp-theme.mjs` ALL PASS、`cdp-media.mjs` 6/6、`cdp-game-info.mjs` 13/13、`cdp-switch-latency.mjs` 171 ms
+- 真机：三档 tier s/m/l 对应 ring 38/50/68、font 11/13/16、overflow 0；`#cur-anc`/`#cur-eq` 点击更新 176/183 ms
+
+### 16.2 本轮纪律
+
+1. **「不支持」= 不渲染**（用户 2026-12-21 第 2 条）：能力位为 false 的条目整行/整卡 `{#if}` 掉，不留置灰和说明文案；整卡空则整卡消失。此前「置灰+说明原因」的规则（§14.5-4）不再适用。
+2. **布局 tier 用实测窗口尺寸，不用 settings prop**：`set_floating_size` 的 Promise 回来才更新 prop 会慢一拍；`window.innerWidth/Height` + resize 监听即时。
+3. **真机刚切过 ANC 后的一小段时间里 EQ 写不进去**（设备侧行为）：`cdp-round15.mjs` 先测音效再测降噪；顺序反了会误报「点音效没反应」。
+4. **改 UI 文案要同步测试脚本**：把「降噪模式」改「模式」时，`cdp-round14.mjs`/`cdp-round15.mjs` 里按文本找卡片的 `find(...includes('降噪模式'))` 要改成 `querySelector('h2').textContent.startsWith('模式')`；`cdp-game-info.mjs` 的「UI 标出双设备不支持」断言在移除后要改成「不再显示双设备连接」。
+5. **本机有捆绑 Python（Pillow 12.3.0）**：`load_workspace_dependencies` 给的 `python.exe` 可用（PATH 上没有 `python`）；`pnpm` 在 `C:\Users\84561\AppData\Roaming\npm\pnpm.cmd`，要先加 PATH。
