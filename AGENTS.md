@@ -574,6 +574,7 @@ pnpm tauri android build --apk --debug --target aarch64
 - `pnpm --dir app tauri build --ci` → 只出 `target/release/edifier-connect-next.exe` 13,374,464 B（12:56:50）
 - CDP：`scripts/cdp-round15.mjs` **26/26**（本轮新增）、`cdp-round14.mjs` **26/26**、`cdp-theme.mjs` ALL PASS、`cdp-media.mjs` 6/6、`cdp-game-info.mjs` 13/13、`cdp-switch-latency.mjs` 171 ms
 - 真机：三档 tier s/m/l 对应 ring 38/50/68、font 11/13/16、overflow 0；`#cur-anc`/`#cur-eq` 点击更新 176/183 ms
+- CI run 50733191587（commit 751adba）→ **completed success**，artifact edifier-connect-next-windows-x64 3,948,471 B（zip 内 target/release/edifier-connect-next.exe 13,378,560 B）
 
 ### 16.2 本轮纪律
 
