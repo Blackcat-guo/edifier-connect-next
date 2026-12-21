@@ -531,6 +531,7 @@ body {
   }
 
   .floating-root {
+    position: relative;
     height: 100%;
     overflow: hidden;
     background: var(--floating-bg);
@@ -539,6 +540,13 @@ body {
     box-shadow: var(--shadow-floating);
     -webkit-backdrop-filter: blur(30px) saturate(180%);
     backdrop-filter: blur(30px) saturate(180%);
+  }
+
+  /* 背景图模式下不能再用玻璃底，否则图会被磨成一片糊。 */
+  .floating-root[data-bg] {
+    background-color: transparent;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
   }
 
   .toolbar-title {

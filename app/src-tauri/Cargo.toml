@@ -24,6 +24,8 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
 futures = "0.3"
+# 背景图以 data URL 交给前端（不走 asset: 协议，避免额外开权限与路径穿越面）。
+base64 = "0.22"
 
 # 全局快捷键只有桌面端有意义；移动端连这个插件都不编译（lib.rs 用 cfg(desktop) 包住）。
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]

@@ -63,6 +63,69 @@ pub struct AppSettings {
     /// 迷你窗高度（逻辑像素）。
     #[serde(default = "default_floating_h")]
     pub floating_height: u32,
+    /// 附加快捷键绑定（用户 2026-12-21 第 7 条：可指定功能的多快捷键）。
+    /// `floating_shortcut` 仍然是「显示/隐藏悬浮窗」的主键，这里只放额外动作。
+    #[serde(default)]
+    pub shortcuts: Vec<ShortcutBinding>,
+    /// 主题强调色（`#rrggbb`）。空串表示用内置令牌色，不做 DIY。
+    #[serde(default)]
+    pub accent: String,
+    /// 主窗背景图文件名（存在配置目录的 `backgrounds/` 下）。空串表示不用背景图。
+    #[serde(default)]
+    pub main_background: String,
+    /// 悬浮窗背景图文件名。空串表示悬浮窗保持默认透明背景。
+    #[serde(default)]
+    pub floating_background: String,
+    /// 背景图之上压的暗化层强度（0-90 %），保证文字仍然可读。
+    #[serde(default = "default_background_dim")]
+    pub background_dim: u8,
+    /// 歌词目录（放 `.lrc` 文件）。空串表示不启用歌词。
+    #[serde(default)]
+    pub lyrics_dir: String,
+    /// 主窗与悬浮窗都隐藏超过这么多分钟后回收页面资源（0 = 不回收）。
+    #[serde(default)]
+    pub idle_reclaim_minutes: u32,
+    /// 电量充到 100% 时弹提示。
+    #[serde(default = "default_true")]
+    pub charge_alert: bool,
+}
+
+/// 一条「动作 → 快捷键」绑定。动作名是固定枚举（见 `SHORTCUT_ACTIONS`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ShortcutBinding {
+    /// 动作 id，如 `toggle-floating` / `anc-2` / `media-next`。
+    pub action: String,
+    /// Tauri 加速键字符串，如 `Ctrl+Alt+D`。
+    pub accelerator: String,
+}
+
+/// 允许绑定的动作清单。界面按这个列表渲染，后端按它校验——
+/// 两处共用一份，避免「界面能选、后端不认」。
+pub const SHORTCUT_ACTIONS: [&str; 16] = [
+    "toggle-floating",
+    "show-main",
+    "reconnect",
+    "anc-1",
+    "anc-2",
+    "anc-3",
+    "eq-0",
+    "eq-1",
+    "eq-2",
+    "eq-3",
+    "game-mode",
+    "media-toggle",
+    "media-next",
+    "media-prev",
+    "shutdown",
+    "toggle-theme",
+];
+
+/// 空闲回收分钟数上限（一天）。
+pub const IDLE_RECLAIM_MAX_MINUTES: u32 = 1440;
+
+fn default_background_dim() -> u8 {
+    60
 }
 
 fn default_floating_w() -> u32 {
@@ -118,6 +181,14 @@ impl Default for AppSettings {
             launch_at_startup: false,
             floating_width: DEFAULT_FLOATING_W,
             floating_height: DEFAULT_FLOATING_H,
+            shortcuts: Vec::new(),
+            accent: String::new(),
+            main_background: String::new(),
+            floating_background: String::new(),
+            background_dim: default_background_dim(),
+            lyrics_dir: String::new(),
+            idle_reclaim_minutes: 0,
+            charge_alert: true,
         }
     }
 }
@@ -146,6 +217,51 @@ impl AppSettings {
                 "迷你窗高度必须在 {}-{} 之间，收到 {}",
                 FLOATING_H_RANGE.0, FLOATING_H_RANGE.1, self.floating_height
             ));
+        }
+        if !self.accent.is_empty() && !is_hex_color(&self.accent) {
+            return Err(format!(
+                "强调色必须是 #rrggbb 形式，收到 {}",
+                self.accent
+            ));
+        }
+        if self.background_dim > 90 {
+            return Err(format!(
+                "背景暗化不能超过 90%（否则内容看不清），收到 {}",
+                self.background_dim
+            ));
+        }
+        if self.idle_reclaim_minutes > IDLE_RECLAIM_MAX_MINUTES {
+            return Err(format!(
+                "空闲回收时间不能超过 {IDLE_RECLAIM_MAX_MINUTES} 分钟，收到 {}",
+                self.idle_reclaim_minutes
+            ));
+        }
+        if self.shortcuts.len() > SHORTCUT_ACTIONS.len() {
+            return Err("快捷键绑定条数超出动作总数".into());
+        }
+        let mut seen: Vec<&str> = Vec::new();
+        let mut keys: Vec<String> = Vec::new();
+        for b in &self.shortcuts {
+            if !SHORTCUT_ACTIONS.contains(&b.action.as_str()) {
+                return Err(format!("未知的快捷键动作：{}", b.action));
+            }
+            if seen.contains(&b.action.as_str()) {
+                return Err(format!("动作 {} 绑定了不止一次", b.action));
+            }
+            seen.push(&b.action);
+            validate_shortcut(&b.accelerator)?;
+            // 两个动作绑同一个键时，系统只会把事件发给先注册的那个，必须提前拒绝。
+            let norm = b.accelerator.trim().to_lowercase();
+            if norm == self.floating_shortcut.trim().to_lowercase() {
+                return Err(format!(
+                    "快捷键 {} 与「显示/隐藏悬浮窗」重复",
+                    b.accelerator
+                ));
+            }
+            if keys.contains(&norm) {
+                return Err(format!("快捷键 {} 被两个动作占用", b.accelerator));
+            }
+            keys.push(norm);
         }
         Ok(())
     }
@@ -199,6 +315,19 @@ pub fn validate_shortcut(text: &str) -> Result<(), String> {
 
 fn path(dir: &Path) -> std::path::PathBuf {
     dir.join("settings.json")
+}
+
+/// `#rrggbb`（允许 `#rgb` 简写）判定。只用于 DIY 强调色，不引入解析库。
+fn is_hex_color(text: &str) -> bool {
+    let t = text.trim();
+    let body = match t.strip_prefix('#') {
+        Some(rest) => rest,
+        None => return false,
+    };
+    if body.len() != 6 && body.len() != 3 {
+        return false;
+    }
+    body.chars().all(|c| c.is_ascii_hexdigit())
 }
 
 /// 读设置；文件不存在或损坏都退回默认值（不阻断启动）。
@@ -322,6 +451,80 @@ mod tests {
     }
 
     #[test]
+    fn new_appearance_and_shortcut_fields_are_validated() {
+        let mut s = AppSettings::default();
+        assert!(s.validate().is_ok(), "默认值必须自洽");
+        assert_eq!(s.background_dim, 60);
+        assert!(s.charge_alert, "满电提示默认开");
+        assert_eq!(s.idle_reclaim_minutes, 0, "默认不回收页面资源");
+
+        s.accent = "#0a84ff".into();
+        assert!(s.validate().is_ok());
+        s.accent = "0a84ff".into();
+        assert!(s.validate().is_err(), "缺 # 的色值要拒绝");
+
+        s.accent.clear();
+        s.background_dim = 91;
+        assert!(s.validate().is_err(), "暗化超过 90% 要拒绝");
+
+        s.background_dim = 60;
+        s.idle_reclaim_minutes = IDLE_RECLAIM_MAX_MINUTES + 1;
+        assert!(s.validate().is_err());
+
+        s.idle_reclaim_minutes = 0;
+        s.shortcuts = vec![ShortcutBinding {
+            action: "no-such-action".into(),
+            accelerator: "Ctrl+Alt+K".into(),
+        }];
+        assert!(s.validate().is_err(), "未知动作要拒绝");
+
+        s.shortcuts = vec![
+            ShortcutBinding {
+                action: "media-next".into(),
+                accelerator: "Ctrl+Alt+K".into(),
+            },
+            ShortcutBinding {
+                action: "media-prev".into(),
+                accelerator: "Ctrl+Alt+K".into(),
+            },
+        ];
+        assert!(s.validate().is_err(), "同一个键绑两个动作要拒绝");
+
+        s.shortcuts = vec![ShortcutBinding {
+            action: "media-next".into(),
+            accelerator: DEFAULT_FLOATING_SHORTCUT.into(),
+        }];
+        assert!(s.validate().is_err(), "与悬浮窗主键冲突要拒绝");
+
+        s.shortcuts = vec![
+            ShortcutBinding {
+                action: "media-next".into(),
+                accelerator: "Ctrl+Alt+K".into(),
+            },
+            ShortcutBinding {
+                action: "media-next".into(),
+                accelerator: "Ctrl+Alt+L".into(),
+            },
+        ];
+        assert!(s.validate().is_err(), "同一动作绑两次要拒绝");
+    }
+
+    #[test]
+    fn old_settings_files_get_new_defaults() {
+        // 旧存档没有本轮新增字段，必须补默认值而不是解析失败。
+        let old = r#"{"floatingShortcut":"Ctrl+Alt+E","updateFeed":""}"#;
+        let parsed: AppSettings = serde_json::from_str(old).expect("旧存档要能解析");
+        assert!(parsed.shortcuts.is_empty());
+        assert!(parsed.accent.is_empty());
+        assert!(parsed.main_background.is_empty());
+        assert!(parsed.floating_background.is_empty());
+        assert_eq!(parsed.background_dim, 60);
+        assert!(parsed.lyrics_dir.is_empty());
+        assert_eq!(parsed.idle_reclaim_minutes, 0);
+        assert!(parsed.charge_alert);
+    }
+
+    #[test]
     fn load_round_trip() {
         let dir = std::env::temp_dir().join(format!("edifier-settings-test-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -337,6 +540,17 @@ mod tests {
             launch_at_startup: true,
             floating_width: 420,
             floating_height: 300,
+            shortcuts: vec![ShortcutBinding {
+                action: "media-next".into(),
+                accelerator: "Ctrl+Alt+Right".into(),
+            }],
+            accent: "#ff375f".into(),
+            main_background: "main-bg.png".into(),
+            floating_background: String::new(),
+            background_dim: 40,
+            lyrics_dir: "D:\\Lyrics".into(),
+            idle_reclaim_minutes: 15,
+            charge_alert: false,
         };
         save(&dir, &s).unwrap();
         assert_eq!(load(&dir), s);

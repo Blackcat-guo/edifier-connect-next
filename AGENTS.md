@@ -614,3 +614,53 @@ pnpm tauri android build --apk --debug --target aarch64
 - `pnpm --dir app tauri build --ci` → 单文件 exe **13,374,464 B**（13:41:35）
 - CDP：`cdp-round15.mjs` **26/26**、`cdp-round14.mjs` **26/26**、`cdp-theme.mjs` ALL PASS、`cdp-media.mjs` **6/6**、`cdp-game-info.mjs` **13/13**、`cdp-switch-latency.mjs` 359 ms（含设备回包）
 - 真机 `get_state.ancModes` = `["标准","降噪","环境声模式"]`，`supportsShutdown=true`
+
+### 18. 2026-12-21 第 7 轮：电量充电 / 悬浮窗歌词 / DIY 外观 / 多快捷键 / 空闲回收 / 托盘去空白
+
+用户原话（本轮）：1.插线后电量显示有问题。2.要求显示充电效果。4.充电到100%弹出提示。5.悬浮窗显示歌词，要求能够充当歌词显示，且背景默认透明。6.要求能Diy主题，以及软件和悬浮窗背景。7.多一些快捷键选项，要求能够指定一些功能并设置其快捷键。8.注意性能占用方面，要求能设置在没有显示主窗口以及悬浮窗只有一个托盘在的时候能够设置时间回收页面资源，只保留其功能运行，但是在打开的时候又需要能快速打开。9.托盘菜单中的子菜单不要显示空白选项，只显示有的。
+
+#### 18.1 做了什么
+
+| 条 | 改动 | 位置 |
+|---|---|---|
+| 1/2/4 | `StateDto.charging` 改为「设备自报 或 插着 USB 线」；新增 `chargingByCable` 标出这是推断值（本机 `0xF2` 无回包，拿不到设备自报充电位）。主窗电量环下 `#charge-state` 显示「充电中 / 已充满 / 电量」。`AppState.charge_alert_armed` 上膛标记 → 跨到 100% 时后端 `emit("charge-full")` → 前端 notice「耳机电量已充满 100%」；设置 `chargeAlert` 默认开 | `commands.rs::to_dto`、`lib.rs` 泵循环、`MainView.svelte` |
+| 5 | 新模块 `lyrics.rs`：本地 .lrc 解析（[offset:] 偏移 / 增强型 `<mm:ss.xx>` 逐字标签 / `[mm:ss:xx]` 三段按秒:小数秒 / 纯文本标 synced=false）；`get_lyrics` 按标题或「标题 - 歌手」找文件；`media.rs` 加 `position_ms/duration_ms/captured_at_ms`；前端 1 s `tick` 外推位置 + 二分找当前行 → 悬浮窗 `#float-lyric`；`settings.lyricsDir` | `lyrics.rs`（13 单测）、`media.rs`、`App.svelte`、`FloatingView.svelte` |
+| 6 | `settings.accent` / `mainBackground` / `floatingBackground` / `backgroundDim`；`import_background`（复制进配置目录 backgrounds/，内容哈希命名，20 MB 上限，扩展名白名单）/ `read_background`（data URL，防路径穿越）；前端 `$effect` 自动 apply（强调色写 --accent 三个令牌）；`FloatingView` 的 `data-bg` 关掉玻璃底 | `settings.rs`、`commands.rs`、`App.svelte`、`app.css` |
+| 7 | `settings.shortcuts: Vec<ShortcutBinding>` + `SHORTCUT_ACTIONS` 16 个动作；校验：未知动作 / 重复动作 / 重复键 / 与悬浮窗主键冲突都拒绝；`lib.rs::register_shortcuts` 全量注销再逐条注册 + `run_shortcut_action` 分发；`set_settings` 的 shortcut_changed 覆盖 shortcuts 并带回滚；主窗设置卡 `#sel-shortcut-action` / `#inp-shortcut-accel` / `#btn-add-shortcut` | `settings.rs`、`lib.rs`、`MainView.svelte` |
+| 8 | 新模块 `reclaim.rs`：`note_visibility` / `should_reclaim` / `reclaim`（`win.destroy()` 销毁 webview）/ `ensure_window`（`run_on_main_thread` + channel **同步**等主线程按 `from_config` 重建）；泵每 4 拍**主动查** `is_visible()`（`hide()` 不发 WindowEvent，靠事件记时会永远不开始）；`show_main_only` / `show_floating_only` 先 `ensure_window`；`settings.idleReclaimMinutes`（默认 0=关，上限 1440） | `reclaim.rs`、`lib.rs`、`commands.rs` |
+| 9 | `tray.rs::refresh` 按 `anc_modes(g)` / `eq_presets(g)` **重建子菜单项**（Tauri 2.12 的 CheckMenuItem 没有 `set_visible`，只能 `remove`/`append`，集合不变时不动菜单避免闪烁）；组号未知时挂一条禁用的「连接耳机后可用」占位；`game-mode` 能力位 false 时 `menu.remove` 整项摘掉 | `tray.rs` |
+
+另修：`set_settings` 成功后 `emit("settings-changed", settings)`，另一个窗口的 settings 跟着更新（否则主窗改歌词目录/背景图，悬浮窗不生效 —— CDP 测试暴露）。
+
+#### 18.2 GitHub 调研（用户要求「先去 GitHub 找类似功能已经实现了的，借鉴方法，Rust 为主，注意性能」）
+
+- `oneincase/media-bridge`（Rust，Windows GSMTC / macOS MediaRemote / Linux MPRIS 系统媒体中间件）—— 最值得借鉴：
+  - **位置外推**：轮询只给锚点（`position_ms + updated_at_ms`），消费端 `position_at(now)` 自己算 → 不必为进度把轮询调密。→ 我们加了 `captured_at_ms`，前端 `playbackPos = positionMs + (Date.now() - capturedAtMs)`，1 s tick 重算（SMTC 仍 3 s 轮询）。
+  - **LRC 细节**：`[offset:±ms]`；增强型 `<mm:ss.xx>` 逐字标签剥离（`a < b > c` 不能误剥）；`[mm:ss:xx]` 三段按 `mm:ss:frac` 不是 `hh:mm:ss`；小数秒按位数换算（1位×100/2位×10/3位原值）；无时间戳的纯文本歌词单独标 `synced=false`；`[Chorus]` 分段不当元数据。→ 都抄进 `lyrics.rs`。
+  - **只缓存命中的歌词查询，不缓存未命中**：用户可能播放中途才补 .lrc。→ 前端 `refreshLyrics` 命中才锁 key。
+  - 事件只报变化、空闲降频（无媒体 2 s）→ 我们已有 visibility 门控 + 3 s。
+- `tranxuanthang/lrcget`（Rust/Tauri LRC 工具）：小数秒按位数、一行多时间标签 → 与上面一致，已吸收。
+- `WXRIW/Lyricify-App`（C#，桌面歌词最流行）只看了定位，未抄代码（非 Rust）。
+- 结论：不引新依赖（避免拉 `regex` 等），只用 std；`lyrics.rs` 解析零依赖，单测 13 个。
+- 未做：在线歌词（LRCLIB）——要发歌名给第三方，本轮不做。
+
+#### 18.3 本轮门禁（实测）
+
+- `cargo test -p edifier-core` → 95 passed
+- `cargo test -p edifier-connect-next` → **63 passed, 1 ignored**（新增 15 个：settings 3 + lyrics 13(含旧) ...）
+- `pnpm --dir app run check` → 0 errors 0 warnings
+- `pnpm --dir app tauri build --ci` → 单文件 exe 13,580,800 B（16:11）
+- CDP：`cdp-round16.mjs` **26/26**（新功能）、`cdp-round16b.mjs` **10/10**（歌词+外推）、`cdp-round16c.mjs` **4/4**（真实回收:60 s 到点 targets=0 → 第二实例 focus.req → 1 s 内重建 targets=2）
+- 回归：`cdp-round14.mjs` 26/26、`cdp-round15.mjs` 26/26、`cdp-theme.mjs` ALL PASS、`cdp-media.mjs` 6/6、`cdp-game-info.mjs` 13/13、`cdp-switch-latency.mjs` 406 ms
+- 歌词端到端：Chrome 播 6 s wav（页面 title=LyricTestSong）→ SMTC title 可读 → .lrc 命中 → 悬浮窗 8 s 内看到 3 句轮换（外推生效）
+
+#### 18.4 本轮坑
+
+- Tauri 2.12 的 `CheckMenuItem` **没有** `set_visible` → 只能从 `Submenu` / `Menu` 上 `remove`/`append` 子菜单项。
+- `WindowEvent` 没有「隐藏」事件：`hide()` 之后 `on_window_event` 不会触发 → 空闲计时必须由泵主动查 `is_visible()`。
+- `run_on_main_thread` 是异步投递：`ensure_window` 必须用 channel 等主线程建成再返回，否则调用方当次 `get_webview_window` 拿到 None。
+- CDP `Runtime.evaluate` 的 rejected Promise 只会给 `exceptionDetails`（没有 `.value`）；测试要在页面里 `.then(()=>'ok').catch(e=>'ERR:'+e)` 折成字符串。
+- `$effect` 里 applyAccent 才能覆盖「直接调 set_settings 改 accent」的路径（只放 saveSettings 不够）。
+- 改设置后要 `emit("settings-changed")`：两个窗口各有自己一份 `settings` 前端状态。
+- 快捷键动作 label 不要写已删的旧文案（此前把「耳机软关机」写进快捷键 label，被 cdp-round14 的「旧文案已消失」断言抓住）→ 改「立即关机」。
+- Chrome 是唯一可用的 SMTC 播放源（无播放器时）：`chrome.exe --user-data-dir=%TEMP%\chrome-smtc-test --autoplay-policy=no-user-gesture-required file:///.../play.html`（页面 `<title>` 就是 SMTC 标题；`durationMs` 来自 audio 元素）。

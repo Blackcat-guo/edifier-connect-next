@@ -23,9 +23,16 @@
   let codec = $state<import("./lib/types").CodecStatus | null>(null);
   /** 系统媒体会话（Windows SMTC）；Android 不轮询，保持 null。 */
   let media = $state<import("./lib/types").MediaInfo | null>(null);
+  /** 当前歌词（本地 .lrc）。空 lines 表示没找到。 */
+  let lyrics = $state<import("./lib/types").Lyrics>({ path: null, synced: false, offsetMs: 0, lines: [] });
+  /// 每秒递增，用来驱动歌词行随时间重算（位置靠外推，不是每拍都问后端）。
+  let tick = $state(0);
+  /** 背景图 data URL（主窗 / 悬浮窗各一份）。 */
+  let mainBg = $state<string | null>(null);
+  let floatingBg = $state<string | null>(null);
   const isAndroid = /Android/i.test(navigator.userAgent);
   let preset = $state<api.Preset>({ enabled: false, ancLevel: null, eqLevel: null, lockAnc: false });
-  let settings = $state<Settings>({ floatingShortcut: "Ctrl+Alt+E", updateFeed: "", knownDevices: [], theme: "dark", watermark: true, autoStandardOnConnect: true, autoConnectLast: true, launchAtStartup: false, floatingWidth: 320, floatingHeight: 184 });
+  let settings = $state<Settings>({ floatingShortcut: "Ctrl+Alt+E", updateFeed: "", knownDevices: [], theme: "dark", watermark: true, autoStandardOnConnect: true, autoConnectLast: true, launchAtStartup: false, floatingWidth: 320, floatingHeight: 184, shortcuts: [], accent: "", mainBackground: "", floatingBackground: "", backgroundDim: 60, lyricsDir: "", idleReclaimMinutes: 0, chargeAlert: true });
   let myDevices = $state<import("./lib/types").KnownDevice[]>([]);
   let models = $state<import("./lib/types").ModelInfo[]>([]);
   let updateInfo = $state<UpdateInfo | null>(null);
@@ -223,6 +230,147 @@
     }
   }
 
+  /**
+   * 读歌词。只在「标题变了」或「歌词目录变了」时重新读盘——
+   * 每 3 s 重读一次 .lrc 是白花 IO，而歌词内容在播放期间不会变。
+   */
+  let lyricsKey = "";
+  async function refreshLyrics() {
+    if (isAndroid) return;
+    const dir = settings.lyricsDir.trim();
+    const key = `${dir}|${media?.title ?? ""}|${media?.artist ?? ""}`;
+    if (!dir || !media?.title) {
+      if (lyrics.lines.length) lyrics = { path: null, synced: false, offsetMs: 0, lines: [] };
+      lyricsKey = key;
+      return;
+    }
+    // 只缓存「命中」：没找到歌词时不锁 key，下一拍还会再找 —— 用户很可能在播放中
+    // 才把 .lrc 丢进目录。缓存未命中会让它永远看不见（media-bridge 的踩坑记录）。
+    if (key === lyricsKey && lyrics.lines.length > 0) return;
+    lyricsKey = key;
+    try {
+      lyrics = await api.getLyrics();
+    } catch (e) {
+      // 目录不存在等错误不打断播放：清空歌词并在控制台留痕。
+      console.warn("读取歌词失败", e);
+      lyrics = { path: null, synced: false, offsetMs: 0, lines: [] };
+    }
+  }
+
+  /**
+   * 当前播放位置（毫秒，外推后）。
+   *
+   * SMTC 3 s 才轮询一次，直接拿 `positionMs` 算歌词会让句子「三秒一跳」。这里按
+   * `positionMs + (now - capturedAtMs)` 外推，做法与 `oneincase/media-bridge` 的
+   * `Playback::position_at()` 一致：轮询只提供锚点，位置由消费端自己算。
+   *
+   * `tick` 每秒递增，驱动重新计算（否则派生值不会自己随时间变）。
+   */
+  const playbackPos = $derived.by(() => {
+    void tick;
+    if (!media?.available || media.positionMs === null) return null;
+    const elapsed = media.playing ? Math.max(0, Date.now() - (media.capturedAtMs || 0)) : 0;
+    const pos = media.positionMs + elapsed;
+    return media.durationMs ? Math.min(pos, media.durationMs) : pos;
+  });
+
+  /**
+   * 当前该显示的歌词行。
+   *
+   * 用外推后的播放位置在当前行上二分；`offsetMs` 按 LRC 通行约定处理（正值 = 歌词
+   * 整体晚出现，所以比较时从位置里减掉）。前奏阶段（还没到第一行）返回 null，
+   * 免得把第一句提前挂在屏幕上。
+   */
+  const currentLyric = $derived.by(() => {
+    const pos = playbackPos;
+    if (!lyrics.synced || !lyrics.lines.length || pos === null) return null;
+    const t = pos - (lyrics.offsetMs || 0);
+    let lo = 0;
+    let hi = lyrics.lines.length - 1;
+    let hit = -1;
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      if (lyrics.lines[mid].atMs <= t) {
+        hit = mid;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    return hit >= 0 ? lyrics.lines[hit].text : null;
+  });
+
+  /**
+   * 应用自定义强调色（用户 2026-12-21 第 6 条 DIY 主题）。
+   *
+   * 只覆盖 `--accent` / `--accent-hover` / `--accent-glow` 三个令牌，其余配色仍走
+   * 内置令牌——这样 DIY 不会把可读性（文字对比、按钮描边）一起改坏。
+   * 空串表示恢复默认：删掉内联变量，让 `app.css` 的令牌生效。
+   */
+  function applyAccent(hex: string) {
+    const root = document.documentElement;
+    const value = (hex || "").trim();
+    if (!/^#[0-9a-fA-F]{3,6}$/.test(value)) {
+      root.style.removeProperty("--accent");
+      root.style.removeProperty("--accent-hover");
+      root.style.removeProperty("--accent-glow");
+      return;
+    }
+    root.style.setProperty("--accent", value);
+    root.style.setProperty("--accent-hover", value);
+    root.style.setProperty("--accent-glow", hexToRgba(value, 0.38));
+  }
+
+  /**
+   * 强调色跟着 `settings.accent` 自动应用。
+   *
+   * 放在 `$effect` 里而不是只在 `saveSettings` 里调用：设置也可能从别处被改
+   * （快捷键切主题、托盘、测试脚本直接调 `set_settings`），界面必须跟着变。
+   */
+  $effect(() => {
+    applyAccent(settings.accent);
+  });
+
+  /** 背景图文件名变了就重读；同样用 `$effect` 兜住所有改动来源。 */
+  $effect(() => {
+    void loadBackgrounds(settings.mainBackground, settings.floatingBackground);
+  });
+
+  /** `#rgb` / `#rrggbb` → `rgba(r,g,b,a)`。给强调色的辉光用。 */
+  function hexToRgba(hex: string, alpha: number): string {
+    let h = hex.replace("#", "");
+    if (h.length === 3) h = h.split("").map((c) => c + c).join("");
+    const n = Number.parseInt(h, 16);
+    const r = (n >> 16) & 255;
+    const g = (n >> 8) & 255;
+    const b = n & 255;
+    return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+  }
+
+  /** 读两张背景图（主窗 / 悬浮窗）。文件名变了才重新读。 */
+  async function loadBackgrounds(mainName: string, floatName: string) {
+    mainBg = mainName ? await api.readBackground(mainName).catch(() => null) : null;
+    floatingBg = floatName ? await api.readBackground(floatName).catch(() => null) : null;
+  }
+
+  /**
+   * 导入背景图：把用户选的路径交给后端复制进配置目录，再把文件名存进设置。
+   * `which` 决定写哪个字段（主窗 / 悬浮窗）。
+   */
+  async function importBackground(which: "main" | "floating", path: string) {
+    if (!path.trim()) return;
+    const name = await guard("导入背景图", () => api.importBackground(path.trim()));
+    if (!name) return;
+    await saveSettings(
+      which === "main" ? { mainBackground: name } : { floatingBackground: name },
+    );
+  }
+
+  /** 清掉背景图（恢复默认底色 / 透明）。 */
+  async function clearBackground(which: "main" | "floating") {
+    await saveSettings(which === "main" ? { mainBackground: "" } : { floatingBackground: "" });
+  }
+
   const controlMedia = (action: "toggle" | "play" | "pause" | "next" | "previous") =>
     guard("媒体控制", async () => {
       await api.mediaControl(action);
@@ -383,7 +531,10 @@
         await refreshMedia();
         // 窗口不可见（最小化/被遮住）时不必轮询：每次读都要起一次 WinRT 会话查询。
         const mediaTimer = setInterval(() => {
-          if (document.visibilityState === "visible") void refreshMedia();
+          if (document.visibilityState === "visible") {
+            void refreshMedia();
+            void refreshLyrics();
+          }
         }, 3000);
         unlisteners.push(() => clearInterval(mediaTimer));
         const onVisible = () => {
@@ -391,6 +542,11 @@
         };
         document.addEventListener("visibilitychange", onVisible);
         unlisteners.push(() => document.removeEventListener("visibilitychange", onVisible));
+        // 歌词行要靠本地时钟外推位置，1 s 一拍就够（人眼分辨不出更细的跳句）。
+        const tickTimer = setInterval(() => {
+          if (document.visibilityState === "visible") tick++;
+        }, 1000);
+        unlisteners.push(() => clearInterval(tickTimer));
       }
       preset = await api.getPreset();
       settings = await api.getSettings();
@@ -410,6 +566,22 @@
       }
       myDevices = await api.listKnownDevices();
       updateInfo = await api.getUpdateInfo();
+      // 设置读到了才有歌词目录：这里补一次，否则冷启动时悬浮窗不显示歌词。
+      void refreshLyrics();
+      // DIY 外观：把强调色写成 CSS 变量，背景图读成 data URL 交给两个视图。
+      // 强调色与背景图由上面的  负责应用。
+      // 满电提示（用户 2026-12-21 第 4 条）：后端只在刚跨到 100% 时发一次。
+      unlisteners.push(
+        await api.onChargeFull(() => {
+          notice = "耳机电量已充满 100%";
+        }),
+      );
+      // 设置变更广播：另一个窗口改了设置时，本窗口要跟着更新（否则「设置了不生效」）。
+      unlisteners.push(
+        await api.onSettingsChanged((next) => {
+          settings = next;
+        }),
+      );
     })();
     return () => unlisteners.forEach((fn) => fn());
   });
@@ -420,6 +592,9 @@
     {snap}
     {busy}
     {media}
+    lyric={currentLyric}
+    background={floatingBg}
+    backgroundDim={settings.backgroundDim}
     floatingWidth={settings.floatingWidth}
     floatingHeight={settings.floatingHeight}
     onsetanc={setAnc}
@@ -478,6 +653,9 @@
     oncheckupdate={() => void checkUpdate()}
     oninstallupdate={() => void installUpdate()}
     onsetnotification={(enabled) => void toggleNotification(enabled)}
+    background={mainBg}
+    onimportbackground={importBackground}
+    onclearbackground={clearBackground}
   />
 {/if}
 

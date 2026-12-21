@@ -16,6 +16,10 @@ mod autostart;
 mod commands;
 // 系统媒体信息/控制（Windows SMTC；其它平台返回不可用）。
 mod media;
+// 歌词：本地 .lrc 解析 + 按标题找文件（悬浮窗歌词显示）。
+mod lyrics;
+// 空闲回收：两窗都隐藏一段时间后销毁 webview 释放内存，需要时再重建。
+mod reclaim;
 mod preset;
 mod settings;
 // 托盘是桌面端专属能力（移动端没有系统托盘），所以整模块只在 desktop 下编译。
@@ -36,18 +40,19 @@ use tokio::sync::Mutex;
 use ble::Engine;
 use commands::AppState;
 
-/// 注册（或改注册）悬浮窗快捷键。返回失败原因，调用方决定是提示还是回滚。
+/// 注册（或改注册）全部全局快捷键：悬浮窗主键 + 用户在设置里绑定的动作键。
 ///
 /// 先全量注销再注册：插件没有「按加速键注销」的等价 API，全量注销也保证不会
 /// 出现「新旧两个键同时生效」这种幽灵行为。
 #[cfg(desktop)]
-pub fn register_floating_shortcut(app: &AppHandle, accelerator: &str) -> Result<(), String> {
-    let parsed = Shortcut::from_str(accelerator)
-        .map_err(|e| format!("快捷键「{accelerator}」无法解析：{e}"))?;
+pub fn register_shortcuts(app: &AppHandle, settings: &crate::settings::AppSettings) -> Result<(), String> {
     let gs = app.global_shortcut();
     let _ = gs.unregister_all();
+
+    let floating = Shortcut::from_str(&settings.floating_shortcut)
+        .map_err(|e| format!("快捷键「{}」无法解析：{e}", settings.floating_shortcut))?;
     let handle = app.clone();
-    gs.on_shortcut(parsed, move |_app, _sc, event: ShortcutEvent| {
+    gs.on_shortcut(floating, move |_app, _sc, event: ShortcutEvent| {
         if event.state() == ShortcutState::Pressed {
             if let Some(win) = handle.get_webview_window("floating") {
                 let visible = win.is_visible().unwrap_or(false);
@@ -55,14 +60,110 @@ pub fn register_floating_shortcut(app: &AppHandle, accelerator: &str) -> Result<
             }
         }
     })
-    .map_err(|e| format!("注册快捷键「{accelerator}」失败（可能已被其它程序占用）：{e}"))
+    .map_err(|e| {
+        format!(
+            "注册快捷键「{}」失败（可能已被其它程序占用）：{e}",
+            settings.floating_shortcut
+        )
+    })?;
+
+    for binding in &settings.shortcuts {
+        let action = binding.action.clone();
+        let accel = binding.accelerator.clone();
+        let parsed = Shortcut::from_str(&accel)
+            .map_err(|e| format!("快捷键「{accel}」无法解析：{e}"))?;
+        let handle = app.clone();
+        gs.on_shortcut(parsed, move |_app, _sc, event: ShortcutEvent| {
+            if event.state() != ShortcutState::Pressed {
+                return;
+            }
+            let handle = handle.clone();
+            let action = action.clone();
+            tauri::async_runtime::spawn(async move {
+                if let Err(e) = run_shortcut_action(&handle, &action).await {
+                    eprintln!("[shortcut] {action}：{e}");
+                    handle.emit("app-error", e).ok();
+                }
+            });
+        })
+        .map_err(|e| format!("注册快捷键「{accel}」（动作 {binding_action}）失败：{e}", binding_action = binding.action))?;
+    }
+    Ok(())
 }
 
-/// 移动端没有系统级全局快捷键。保留同名函数是为了让 `set_settings` 不必按平台分叉，
-/// 但**返回错误而不是 `Ok(())`**：静默成功会让用户以为快捷键已生效（§7 静默 no-op 是缺陷）。
+/// 移动端没有系统级全局快捷键。返回错误而不是 `Ok(())`：
+/// 静默成功会让用户以为快捷键已生效（§7 静默 no-op 是缺陷）。
 #[cfg(not(desktop))]
-pub fn register_floating_shortcut(_app: &AppHandle, _accelerator: &str) -> Result<(), String> {
+pub fn register_shortcuts(_app: &AppHandle, _settings: &crate::settings::AppSettings) -> Result<(), String> {
     Err(String::from("当前平台不支持全局快捷键（仅桌面版提供）"))
+}
+
+/// 执行一个快捷键动作。动作名来自 `settings::SHORTCUT_ACTIONS`，未知动作直接报错。
+#[cfg(desktop)]
+pub async fn run_shortcut_action(app: &AppHandle, action: &str) -> Result<(), String> {
+    use tauri::Manager;
+    let st = app.state::<commands::AppState>();
+    match action {
+        "toggle-floating" => {
+            commands::toggle_floating(app.clone()).map(|_| ())
+        }
+        "show-main" => commands::set_window_mode(app.clone(), "main".into()),
+        "reconnect" => commands::reconnect_last(app.clone()).await,
+        "game-mode" => {
+            let on = st
+                .session
+                .lock()
+                .await
+                .as_ref()
+                .and_then(|s| s.snapshot().game_on)
+                .unwrap_or(false);
+            commands::set_game_mode(st.clone(), !on).await.map(|_| ())
+        }
+        "media-toggle" => crate::media::control("toggle").await,
+        "media-next" => crate::media::control("next").await,
+        "media-prev" => crate::media::control("previous").await,
+        "shutdown" => commands::shutdown_device(st.clone()).await,
+        "toggle-theme" => {
+            let mut s = st.settings.lock().await.clone();
+            // 深色 ↔ 浅色直接互换；跟随系统时切到与当前系统相反的固定主题，
+            // 保证快捷键按下去一定有肉眼可见的变化。
+            s.theme = match s.theme.as_str() {
+                "light" => "dark".into(),
+                "dark" => "light".into(),
+                _ => {
+                    if crate::commands::system_prefers_light() {
+                        "dark".into()
+                    } else {
+                        "light".into()
+                    }
+                }
+            };
+            commands::set_settings(app.clone(), st.clone(), s).await.map(|_| ())
+        }
+        other if other.starts_with("anc-") => {
+            let level: u8 = other[4..].parse().map_err(|_| format!("动作「{other}」不是合法档位"))?;
+            commands::set_anc_level(st.clone(), level, None).await
+        }
+        other if other.starts_with("eq-") => {
+            let level: u8 = other[3..].parse().map_err(|_| format!("动作「{other}」不是合法档位"))?;
+            commands::set_eq_level(st.clone(), level).await
+        }
+        other => Err(format!("未知的快捷键动作：{other}")),
+    }
+}
+
+#[cfg(not(desktop))]
+pub async fn run_shortcut_action(_app: &AppHandle, action: &str) -> Result<(), String> {
+    Err(format!("当前平台不支持快捷键动作 {action}"))
+}
+
+/// 兼容旧调用点：只注册悬浮窗主键（等价于「没有额外绑定」）。
+#[cfg(desktop)]
+pub fn register_floating_shortcut(app: &AppHandle, accelerator: &str) -> Result<(), String> {
+    let mut s = crate::settings::AppSettings::default();
+    s.floating_shortcut = accelerator.to_string();
+    s.shortcuts.clear();
+    register_shortcuts(app, &s)
 }
 
 /// 单实例守卫：同一台机器只允许一个进程占用耳机的控制通道。
@@ -141,7 +242,7 @@ pub fn run() {
             let settings = settings::load(&config_dir);
             // 快捷键注册在 setup 末尾用原值；状态里存一份给 set_settings 读旧值。
             let settings_for_state = settings.clone();
-            let shortcut_accel = settings.floating_shortcut.clone();
+            let shortcut_settings = settings.clone();
 
             // 蓝牙引擎在 Tauri 的异步运行时里初始化；失败不 panic，把错误带给前端。
             let handle = app.handle().clone();
@@ -174,6 +275,8 @@ pub fn run() {
                     relink_at: Arc::new(std::sync::Mutex::new(None)),
                     countdown: Arc::new(Mutex::new(None)),
                     floating_dims: Arc::new(std::sync::Mutex::new(dims)),
+                    charge_alert_armed: Arc::new(std::sync::Mutex::new(true)),
+                    idle_since: Arc::new(std::sync::Mutex::new(None)),
                 });
                 handle.emit("ble-ready", ()).ok();
 
@@ -261,6 +364,32 @@ pub fn run() {
                                     let _ = std::fs::remove_file(req);
                                     let _ = crate::commands::set_window_mode(bg.clone(), "main".into());
                                 }
+                            }
+                        }
+                        // 空闲回收（用户 2026-12-21 第 8 条）：两窗都隐藏超过设定时长，
+                        // 就把 webview 销毁掉，只留托盘/泵/BLE 继续跑。每 4 拍查一次即可。
+                        //
+                        // 可见性由这里主动查，**不依赖窗口事件**：实测 `hide()` 不产生
+                        // 任何 `WindowEvent`，靠事件记时会永远停在「未开始」。
+                        if tick % 4 == 2 {
+                            let state = bg.state::<AppState>();
+                            let any_visible = [crate::reclaim::MAIN, crate::reclaim::FLOATING]
+                                .iter()
+                                .any(|label| {
+                                    bg.get_webview_window(label)
+                                        .and_then(|w| w.is_visible().ok())
+                                        .unwrap_or(false)
+                                });
+                            crate::reclaim::note_visibility(&state, any_visible);
+                            let limit = state
+                                .settings
+                                .try_lock()
+                                .map(|s| s.idle_reclaim_minutes)
+                                .unwrap_or(0);
+                            if !any_visible && crate::reclaim::should_reclaim(&state, limit) {
+                                crate::reclaim::reclaim(&bg);
+                                // 回收后清掉计时，避免下一拍立刻又触发。
+                                crate::reclaim::note_visibility(&state, true);
                             }
                         }
                         {
@@ -372,6 +501,48 @@ pub fn run() {
                                 if tick % 17 == 0 {
                                     let cmd = edifier_core::commands::battery_query();
                                     s.execute(&cmd).ok();
+                                }
+
+                                // 充满提示（用户 2026-12-21 第 4 条）：只在「充电中且刚跨到 100%」
+                                // 时提示一次，避免每拍都弹。
+                                {
+                                    let snap = s.snapshot();
+                                    let full = snap.battery_percent == Some(100);
+                                    let wired = crate::audio::wired_usb().is_some();
+                                    let charging = snap
+                                        .device_state
+                                        .map(|d| d.charging)
+                                        .unwrap_or(false)
+                                        || wired;
+                                    let just_full = bg
+                                        .try_state::<AppState>()
+                                        .map(|st| {
+                                            let mut armed = st.charge_alert_armed.lock().unwrap();
+                                            // 未满时重新上膛；满电且上膛过才提示一次。
+                                            if !full {
+                                                *armed = true;
+                                                false
+                                            } else {
+                                                let was = *armed;
+                                                *armed = false;
+                                                was && charging
+                                            }
+                                        })
+                                        .unwrap_or(false);
+                                    if just_full {
+                                        let alert_on = bg
+                                            .try_state::<AppState>()
+                                            .map(|st| {
+                                                st.settings
+                                                    .try_lock()
+                                                    .map(|s| s.charge_alert)
+                                                    .unwrap_or(true)
+                                            })
+                                            .unwrap_or(true);
+                                        if alert_on {
+                                            bg.emit("charge-full", ()).ok();
+                                        }
+                                    }
                                 }
 
                                 if changed {
@@ -492,12 +663,12 @@ pub fn run() {
             // 注册失败不 panic——被别的程序占用是常见情况，界面必须能看到原因。
             // 移动端不注册（`register_floating_shortcut` 会返回明确错误），因此这里只做桌面。
             #[cfg(desktop)]
-            if let Err(e) = register_floating_shortcut(app.handle(), &shortcut_accel) {
+            if let Err(e) = register_shortcuts(app.handle(), &shortcut_settings) {
                 eprintln!("[shortcut] {e}");
                 app.handle().emit("app-error", e).ok();
             }
             #[cfg(not(desktop))]
-            let _ = &shortcut_accel;
+            let _ = &shortcut_settings;
 
             Ok(())
         })
@@ -540,6 +711,9 @@ pub fn run() {
             commands::get_codec_status,
             commands::get_media_info,
             commands::media_control,
+            commands::get_lyrics,
+            commands::import_background,
+            commands::read_background,
             commands::set_notification,
             commands::pair_device,
         ])

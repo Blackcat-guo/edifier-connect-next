@@ -53,6 +53,9 @@
     onfloatsize,
     launchAtStartup,
     onautostart,
+    background,
+    onimportbackground,
+    onclearbackground,
   }: {
     snap: StateDto;
     /// 系统媒体会话（Windows SMTC）；没有会话时为 null。
@@ -81,6 +84,12 @@
     /// 切窗口模式：mini 与主窗互斥，只显示一个。
     onwindowmode: (mode: "main" | "floating") => void;
     onfloatsize: (width: number, height: number) => void;
+    /// 主窗背景图 data URL；null 表示不用背景图。
+    background: string | null;
+    /// 导入背景图：`which` 决定写主窗还是悬浮窗的字段，`path` 是用户选的本地文件。
+    onimportbackground: (which: "main" | "floating", path: string) => void;
+    /// 清掉某个窗口的背景图。
+    onclearbackground: (which: "main" | "floating") => void;
     /// 开机自启的**真实**状态（读注册表，不信配置文件）。
     launchAtStartup: boolean;
     onautostart: (enabled: boolean) => void;
@@ -230,6 +239,53 @@
   // 设置项直接读 props、改动即保存：设置页没有「取消」语义，改了就落盘更符合预期。
   const saveShortcut = (v: string) => onsavesettings({ floatingShortcut: v.trim() });
   const saveFeed = (v: string) => onsavesettings({ updateFeed: v.trim() });
+
+  // ── 多快捷键（用户 2026-12-21 第 7 条）──────────────────────────────────────
+  // 动作清单与后端 `settings::SHORTCUT_ACTIONS` 一一对应；两处不同步会被后端校验拒绝。
+  const SHORTCUT_ACTIONS: Array<{ id: string; label: string }> = [
+    { id: "toggle-floating", label: "显示/隐藏悬浮窗" },
+    { id: "show-main", label: "显示主窗口" },
+    { id: "reconnect", label: "重新连接耳机" },
+    { id: "anc-1", label: "模式：标准" },
+    { id: "anc-2", label: "模式：降噪" },
+    { id: "anc-3", label: "模式：环境声" },
+    { id: "eq-0", label: "音效：经典" },
+    { id: "eq-1", label: "音效：流行" },
+    { id: "eq-2", label: "音效：古典" },
+    { id: "eq-3", label: "音效：摇滚" },
+    { id: "game-mode", label: "游戏模式开关" },
+    { id: "media-toggle", label: "播放/暂停" },
+    { id: "media-next", label: "下一首" },
+    { id: "media-prev", label: "上一首" },
+    { id: "shutdown", label: "立即关机" },
+    { id: "toggle-theme", label: "深色/浅色切换" },
+  ];
+  let newShortcutAction = $state("media-next");
+  let newShortcutAccel = $state("");
+  let bgPaths = $state<Record<string, string>>({ main: "", floating: "" });
+
+  const actionLabel = (id: string) =>
+    SHORTCUT_ACTIONS.find((a) => a.id === id)?.label ?? id;
+
+  /// 已经绑过的动作不再出现在下拉里，避免「同一动作绑两次」被后端拒绝。
+  const availableShortcutActions = $derived(
+    SHORTCUT_ACTIONS.filter((a) => !settings.shortcuts.some((b) => b.action === a.id)),
+  );
+
+  function addShortcut() {
+    const accel = newShortcutAccel.trim();
+    if (!accel) return;
+    const action = newShortcutAction;
+    if (settings.shortcuts.some((b) => b.action === action)) return;
+    onsavesettings({ shortcuts: [...settings.shortcuts, { action, accelerator: accel }] });
+    newShortcutAccel = "";
+  }
+
+  function removeShortcut(index: number) {
+    const next = settings.shortcuts.slice();
+    next.splice(index, 1);
+    onsavesettings({ shortcuts: next });
+  }
 </script>
 
 <div class="flex h-full flex-col">
@@ -444,7 +500,24 @@
           <div class="grid h-[100px] w-[100px] place-items-center rounded-full bg-[var(--bg-card)]">
             <div class="text-center">
               <div class="num text-2xl font-semibold tracking-[-0.03em]">{pct(snap.batteryPercent)}</div>
-              <div class="mt-0.5 text-[11px] text-[var(--text-dim)]">{snap.charging ? "充电中" : "电量"}</div>
+              <!-- 充电状态：插线时显示「充电中」，并区分是设备自报还是按插线推断。 -->
+              <div
+                id="charge-state"
+                class="mt-0.5 text-[11px]"
+                class:text-[var(--ok)]={snap.charging}
+                class:text-[var(--text-dim)]={!snap.charging}
+                title={snap.chargingByCable
+                  ? "按「插着 USB 线」判断（本机设备状态命令 0xF2 无回包，读不到设备自报的充电位）"
+                  : "来自设备自报的充电状态"}
+              >
+                {#if snap.charging && snap.batteryPercent === 100}
+                  已充满
+                {:else if snap.charging}
+                  充电中
+                {:else}
+                  电量
+                {/if}
+              </div>
             </div>
           </div>
         </div>
@@ -865,6 +938,159 @@
         <p class="mt-1 text-[11px] text-[var(--text-dim)]">
           迷你窗里右上角的 ⤢ 按钮也能就地切换这三档。改尺寸不会移动窗口位置。
         </p>
+      </div>
+
+      <!-- 多快捷键（用户 2026-12-21 第 7 条）：可给任意支持的动作绑一个键。 -->
+      <div class="mb-3 text-[13px] text-[var(--text-dim)]">
+        功能快捷键
+        <div class="mt-1 flex flex-col gap-2">
+          {#if settings.shortcuts.length === 0}
+            <p class="text-[11px] text-[var(--text-dim)]">
+              还没有绑定。选一个动作、填一个快捷键（例如 Ctrl+Alt+D），点「添加」。
+            </p>
+          {:else}
+            {#each settings.shortcuts as b, i (b.action)}
+              <div class="flex items-center justify-between gap-2 rounded-lg border border-[var(--line)] px-2 py-1">
+                <span class="text-[12px] text-[var(--text)]">{actionLabel(b.action)}</span>
+                <span class="num text-[12px]">{b.accelerator}</span>
+                <button
+                  class="pill !px-2 !py-0.5 text-[11px]"
+                  onclick={() => removeShortcut(i)}>移除</button
+                >
+              </div>
+            {/each}
+          {/if}
+          <div class="flex flex-wrap items-center gap-2">
+            <select
+              id="sel-shortcut-action"
+              class="rounded-lg border border-[var(--line)] bg-[var(--bg-input)] px-2 py-1 text-[12px] text-[var(--text)]"
+              bind:value={newShortcutAction}
+            >
+              {#each availableShortcutActions as a (a.id)}
+                <option value={a.id}>{a.label}</option>
+              {/each}
+            </select>
+            <input
+              id="inp-shortcut-accel"
+              class="w-40 rounded-lg border border-[var(--line)] bg-transparent px-2 py-1 text-[12px]"
+              placeholder="Ctrl+Alt+D"
+              bind:value={newShortcutAccel}
+            />
+            <button id="btn-add-shortcut" class="btn px-3 py-1 text-[12px]" onclick={addShortcut}>
+              添加
+            </button>
+          </div>
+          <p class="text-[11px] text-[var(--text-dim)]">
+            快捷键由系统全局注册；与其它程序冲突时会报错并保持原设置。
+            「显示/隐藏悬浮窗」用上面那个主键。
+          </p>
+        </div>
+      </div>
+
+      <!-- DIY 外观（用户 2026-12-21 第 6 条）：强调色 + 两个窗口各自的背景图。 -->
+      <div class="mb-3 text-[13px] text-[var(--text-dim)]">
+        DIY 外观
+        <div class="mt-1 flex flex-wrap items-center gap-2">
+          <label class="flex items-center gap-2 text-[12px]">
+            强调色
+            <input
+              id="inp-accent"
+              type="color"
+              class="h-7 w-10 rounded border border-[var(--line)] bg-transparent"
+              value={settings.accent || "#0a84ff"}
+              onchange={(e) => onsavesettings({ accent: e.currentTarget.value })}
+            />
+          </label>
+          <button class="pill text-[12px]" onclick={() => onsavesettings({ accent: "" })}>
+            恢复默认配色
+          </button>
+        </div>
+        <div class="mt-2 flex flex-col gap-2">
+          {#each [{ key: "main", label: "主窗背景" }, { key: "floating", label: "悬浮窗背景" }] as const as row (row.key)}
+            <div class="flex flex-wrap items-center gap-2 text-[12px]">
+              <span class="w-20">{row.label}</span>
+              <input
+                id={`inp-bg-${row.key}`}
+                class="w-56 rounded-lg border border-[var(--line)] bg-transparent px-2 py-1 text-[12px]"
+                placeholder="图片路径，例如 D:\\Pictures\\bg.png"
+                bind:value={bgPaths[row.key]}
+              />
+              <button
+                class="pill text-[12px]"
+                onclick={() => onimportbackground(row.key, bgPaths[row.key])}
+              >
+                导入
+              </button>
+              {#if (row.key === "main" ? settings.mainBackground : settings.floatingBackground)}
+                <span class="text-[11px] text-[var(--ok)]">已启用</span>
+                <button class="pill text-[12px]" onclick={() => onclearbackground(row.key)}>
+                  移除
+                </button>
+              {:else}
+                <span class="text-[11px] text-[var(--text-dim)]">
+                  {row.key === "floating" ? "未设置（保持透明）" : "未设置"}
+                </span>
+              {/if}
+            </div>
+          {/each}
+          <label class="flex items-center gap-2 text-[12px]">
+            背景暗化
+            <input
+              id="inp-bg-dim"
+              type="range"
+              min="0"
+              max="90"
+              step="5"
+              value={settings.backgroundDim}
+              class="w-40 accent-[var(--accent)]"
+              onchange={(e) => onsavesettings({ backgroundDim: Number(e.currentTarget.value) })}
+            />
+            <span class="num w-8 text-right text-[11px]">{settings.backgroundDim}%</span>
+          </label>
+        </div>
+        <p class="mt-1 text-[11px] text-[var(--text-dim)]">
+          图片会被复制进应用配置目录，原文件移动或删除都不影响。支持 png/jpg/webp/bmp，20 MB 以内。
+        </p>
+      </div>
+
+      <!-- 歌词与资源回收（用户 2026-12-21 第 5、8 条）。 -->
+      <div class="mb-3 text-[13px] text-[var(--text-dim)]">
+        歌词与资源占用
+        <label class="mt-1 block text-[12px]">
+          歌词目录（放 .lrc 文件，按歌名匹配；留空关闭歌词）
+          <input
+            id="inp-lyrics-dir"
+            class="field mt-1 w-full"
+            value={settings.lyricsDir}
+            onchange={(e) => onsavesettings({ lyricsDir: e.currentTarget.value.trim() })}
+            placeholder="D:\\Lyrics"
+          />
+        </label>
+        <label class="mt-2 block text-[12px]">
+          主窗与悬浮窗都隐藏后，多少分钟回收页面资源（0 = 不回收）
+          <input
+            id="inp-idle-reclaim"
+            type="number"
+            min="0"
+            max="1440"
+            class="field mt-1 w-24"
+            value={settings.idleReclaimMinutes}
+            onchange={(e) =>
+              onsavesettings({ idleReclaimMinutes: Number(e.currentTarget.value) || 0 })}
+          />
+        </label>
+        <p class="mt-1 text-[11px] text-[var(--text-dim)]">
+          回收只是销毁两个窗口的页面进程，托盘、耳机连接与后台刷新照常工作；再打开窗口时会自动重建。
+        </p>
+        <label class="mt-2 flex items-center gap-2 text-[12px]">
+          <input
+            id="chk-charge-alert"
+            type="checkbox"
+            checked={settings.chargeAlert}
+            onchange={(e) => onsavesettings({ chargeAlert: e.currentTarget.checked })}
+          />
+          电量充到 100% 时提示
+        </label>
       </div>
 
       <label class="mb-3 block text-[13px] text-[var(--text-dim)]">

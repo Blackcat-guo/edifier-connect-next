@@ -42,6 +42,30 @@ export const refreshDeviceInfo = () => invoke<StateDto>("refresh_device_info");
 /** 当前系统媒体会话（Windows SMTC）；没有会话时 available=false。 */
 export const getMediaInfo = () => invoke<import("./types").MediaInfo>("get_media_info");
 
+/** 当前这首歌的歌词（本地 .lrc，按标题找）。没配目录或没找到都返回空歌词。 */
+export const getLyrics = () => invoke<import("./types").Lyrics>("get_lyrics");
+
+/** 把本地图片复制进配置目录，返回落地文件名（导入背景图用）。 */
+export const importBackground = (path: string) =>
+  invoke<string>("import_background", { path });
+
+/** 读背景图并返回 data URL；文件不存在返回 null。 */
+export const readBackground = (name: string) =>
+  invoke<string | null>("read_background", { name });
+
+/** 充满电时由后端推送（只在刚跨到 100% 时发一次）。 */
+export const onChargeFull = (cb: () => void): Promise<UnlistenFn> =>
+  listen("charge-full", () => cb());
+
+/**
+ * 设置被改动时推送（`set_settings` 落盘后广播）。
+ *
+ * 两个窗口各自持有一份前端 settings：主窗改了背景图/歌词目录/强调色后，
+ * 悬浮窗必须靠这个事件才知道要重新渲染。
+ */
+export const onSettingsChanged = (cb: (s: import("./types").Settings) => void): Promise<UnlistenFn> =>
+  listen<import("./types").Settings>("settings-changed", (e) => cb(e.payload));
+
 /** 控制当前媒体会话。`toggle` 按当前状态播放/暂停。 */
 export const mediaControl = (action: "toggle" | "play" | "pause" | "next" | "previous") =>
   invoke<void>("media_control", { action });

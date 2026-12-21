@@ -31,6 +31,17 @@ pub const EQ_SLOTS: [u8; 8] = [0, 1, 2, 3, 4, 5, 6, 7];
 pub struct TrayHandles {
     pub anc: Vec<CheckMenuItem<Wry>>,
     pub eq: Vec<CheckMenuItem<Wry>>,
+    pub anc_menu: Submenu<Wry>,
+    pub eq_menu: Submenu<Wry>,
+    /// 顶层菜单：能力位为假时要整项摘掉「游戏模式」，只能从顶层菜单上动手。
+    pub menu: Menu<Wry>,
+    /// 当前子菜单里实际挂着哪些档位。Tauri 2 的菜单项没有 `set_visible`，
+    /// 要「只显示存在的档位」只能增删子菜单项，这里记着上一次的集合用于比对。
+    /// `None` 表示现在挂的是「未连接」占位项。
+    pub anc_shown: std::sync::Mutex<Option<Vec<u8>>>,
+    pub eq_shown: std::sync::Mutex<Option<Vec<u8>>>,
+    pub anc_placeholder: MenuItem<Wry>,
+    pub eq_placeholder: MenuItem<Wry>,
     pub game: CheckMenuItem<Wry>,
     pub floating: CheckMenuItem<Wry>,
 }
@@ -85,7 +96,8 @@ pub fn build(app: &AppHandle<Wry>) -> tauri::Result<TrayRuntime> {
     let eq_menu = Submenu::with_items(app, "音效预设", true, &eq_refs)?;
 
     // 游戏模式只有一台设备、一个开关，和 ANC/EQ 的档位列表不同，直接放顶层。
-    // 能力位不支持时由 `refresh()` 禁用并写明原因。
+    // 能力位不支持时由 `refresh()` 直接移除这一项（用户 2026-12-21 第 9 条：
+    // 托盘里不留「该机型不支持」这种空白/禁用占位项）。
     let game = CheckMenuItem::with_id(app, "game-mode", "游戏模式", true, false, None::<&str>)?;
     let floating = CheckMenuItem::with_id(app, "floating", "迷你模式", true, false, None::<&str>)?;
     let show_main = MenuItem::with_id(app, "show-main", "显示主窗口", true, None::<&str>)?;
@@ -93,6 +105,12 @@ pub fn build(app: &AppHandle<Wry>) -> tauri::Result<TrayRuntime> {
     let quit = MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?;
     let sep1 = PredefinedMenuItem::separator(app)?;
     let sep2 = PredefinedMenuItem::separator(app)?;
+
+    // 未连接时的占位项：两个子菜单不能是空的（空子菜单在 Windows 上点不开）。
+    let anc_placeholder =
+        MenuItem::with_id(app, "anc-placeholder", "连接耳机后可用", false, None::<&str>)?;
+    let eq_placeholder =
+        MenuItem::with_id(app, "eq-placeholder", "连接耳机后可用", false, None::<&str>)?;
 
     let menu = Menu::with_items(
         app,
@@ -138,6 +156,14 @@ pub fn build(app: &AppHandle<Wry>) -> tauri::Result<TrayRuntime> {
         handles: TrayHandles {
             anc: anc_items,
             eq: eq_items,
+            anc_menu,
+            eq_menu,
+            menu,
+            // 建菜单时两个子菜单里放的是全部槽位，占位项还没挂上。
+            anc_shown: std::sync::Mutex::new(Some(ANC_SLOTS.to_vec())),
+            eq_shown: std::sync::Mutex::new(Some(EQ_SLOTS.to_vec())),
+            anc_placeholder,
+            eq_placeholder,
             game,
             floating,
         },
@@ -148,9 +174,11 @@ pub fn build(app: &AppHandle<Wry>) -> tauri::Result<TrayRuntime> {
 /// 把勾选状态与标签刷成设备当前值。
 ///
 /// `anc_group` / `eq_group` 来自 `0xD8` 能力位（`ncGroupIndex` / `eqGroupIndex`）。读到组号后：
-/// 标签改成官方组表里的真名，把该组**不存在**的档位隐藏起来——否则菜单会列出一堆设备
-/// 根本没有的档位（旧版硬编码 5 档，其中「自定义」W820NB 根本没有，这就是「音效预设不对」）。
-/// `None` 表示还没读到组号，此时保留「模式 N / 音效 N」原名、全不勾选（不猜）。
+/// 标签改成官方组表里的真名，并把该组**不存在**的档位从子菜单里摘掉——否则菜单会列出
+/// 一堆设备根本没有的档位（旧版硬编码 5 档，其中「自定义」W820NB 根本没有，这就是
+/// 「音效预设不对」）。Tauri 2 的 `CheckMenuItem` 没有 `set_visible`，所以这里是
+/// **重建子菜单项**：集合变了才动菜单，没变只更新勾选。
+/// `None` 表示还没读到组号，此时挂一条「连接耳机后可用」的占位项（空子菜单点不开）。
 pub fn refresh(
     rt: &TrayRuntime,
     anc_group: Option<u8>,
@@ -161,52 +189,129 @@ pub fn refresh(
     game_on: Option<bool>,
     floating_visible: bool,
 ) {
+    // 只在组号已知时才谈「这个组有哪些档位」；未知时显示全部槽位名（不猜名字）。
+    let anc_want: Option<Vec<u8>> = anc_group.map(|g| {
+        edifier_core::tables::anc_modes(g)
+            .into_iter()
+            .map(|m| m.level)
+            .collect()
+    });
+    let eq_want: Option<Vec<u8>> = eq_group.map(|g| {
+        edifier_core::tables::eq_presets(g)
+            .into_iter()
+            .map(|p| p.level)
+            .collect()
+    });
+
+    rebuild_submenu(
+        &rt.handles.anc_menu,
+        &rt.handles.anc,
+        &rt.handles.anc_shown,
+        &rt.handles.anc_placeholder,
+        ANC_SLOTS.as_slice(),
+        anc_want.as_deref(),
+        |level| {
+            anc_group
+                .and_then(|g| edifier_core::tables::anc_name(g, level))
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("模式 {level}"))
+        },
+    );
+    rebuild_submenu(
+        &rt.handles.eq_menu,
+        &rt.handles.eq,
+        &rt.handles.eq_shown,
+        &rt.handles.eq_placeholder,
+        EQ_SLOTS.as_slice(),
+        eq_want.as_deref(),
+        |level| {
+            eq_group
+                .and_then(|g| edifier_core::tables::eq_name(g, level))
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("音效 {level}"))
+        },
+    );
+
     for (i, item) in rt.handles.anc.iter().enumerate() {
-        let level = ANC_SLOTS[i];
-        let name = anc_group.and_then(|g| edifier_core::tables::anc_name(g, level));
-        // 组号未知时用「模式 N」占位；已知时用组表真名，组里没有的档禁用。
-        match name {
-            Some(n) => {
-                let _ = item.set_text(n);
-                let _ = item.set_enabled(true);
-            }
-            None => {
-                if anc_group.is_some() {
-                    let _ = item.set_enabled(false);
-                } else {
-                    let _ = item.set_text(format!("模式 {level}"));
-                }
-            }
-        }
-        let _ = item.set_checked(anc == Some(level));
+        let _ = item.set_checked(anc == Some(ANC_SLOTS[i]));
     }
     for (i, item) in rt.handles.eq.iter().enumerate() {
-        let level = EQ_SLOTS[i];
-        let name = eq_group.and_then(|g| edifier_core::tables::eq_name(g, level));
-        match name {
-            Some(n) => {
-                let _ = item.set_text(n);
-                let _ = item.set_enabled(true);
-            }
-            None => {
-                if eq_group.is_some() {
-                    let _ = item.set_enabled(false);
-                } else {
-                    let _ = item.set_text(format!("音效 {level}"));
+        let _ = item.set_checked(eq == Some(EQ_SLOTS[i]));
+    }
+
+    // 游戏模式：不支持时直接摘掉，不留禁用占位（用户 2026-12-21 第 9 条）。
+    let present = rt
+        .handles
+        .menu
+        .get(&tauri::menu::MenuId::new("game-mode"))
+        .is_some();
+    match (game_supported, present) {
+        (true, false) => {
+            let _ = rt.handles.menu.append(&rt.handles.game);
+        }
+        (false, true) => {
+            let _ = rt.handles.menu.remove(&rt.handles.game);
+        }
+        _ => {}
+    }
+    if game_supported {
+        let _ = rt.handles.game.set_text("游戏模式（低延迟）");
+        let _ = rt.handles.game.set_checked(game_on == Some(true));
+    }
+    let _ = rt.handles.floating.set_checked(floating_visible);
+}
+
+/// 把子菜单项对齐到「本机型真实存在的档位」。
+///
+/// `slots` 是全量槽位（菜单项句柄按它建立，下标即槽位），`want` 是本次应该显示的档位；
+/// `want == None` 表示还没读到组号，挂占位项。集合与上次一致时不动菜单，避免每次状态
+/// 变化都重建原生菜单（Windows 上重建有可见闪烁）。
+fn rebuild_submenu<F>(
+    menu: &Submenu<Wry>,
+    items: &[CheckMenuItem<Wry>],
+    shown: &std::sync::Mutex<Option<Vec<u8>>>,
+    placeholder: &MenuItem<Wry>,
+    slots: &[u8],
+    want: Option<&[u8]>,
+    label: F,
+) where
+    F: Fn(u8) -> String,
+{
+    let mut guard = match shown.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    let want_vec: Option<Vec<u8>> = want.map(|w| w.to_vec());
+    if *guard == want_vec {
+        // 集合没变：只刷新文字（档位名来自组表，组号变了文字才需要变，这里顺手保证一致）。
+        if let Some(list) = want_vec.as_deref() {
+            for level in list {
+                if let Some(idx) = slots.iter().position(|s| s == level) {
+                    let _ = items[idx].set_text(label(*level));
                 }
             }
         }
-        let _ = item.set_checked(eq == Some(level));
+        return;
     }
-    // 游戏模式：不支持时禁用并写清原因，避免用户点了没反应却不知道为什么。
-    let _ = rt.handles.game.set_enabled(game_supported);
-    let _ = rt.handles.game.set_text(if game_supported {
-        "游戏模式（低延迟）"
-    } else {
-        "游戏模式（该机型不支持）"
-    });
-    let _ = rt.handles.game.set_checked(game_on == Some(true));
-    let _ = rt.handles.floating.set_checked(floating_visible);
+    // 集合变了：清空后按需重挂。逐个移除比 remove_at 更稳（顺序与句柄无关）。
+    let existing = menu.items().unwrap_or_default();
+    for kind in existing {
+        let _ = menu.remove(&kind);
+    }
+    match want_vec.as_deref() {
+        Some(list) if !list.is_empty() => {
+            for level in list {
+                if let Some(idx) = slots.iter().position(|s| s == level) {
+                    let _ = items[idx].set_text(label(*level));
+                    let _ = menu.append(&items[idx]);
+                }
+            }
+        }
+        _ => {
+            let _ = menu.append(placeholder);
+        }
+    }
+    *guard = want_vec;
 }
 
 /// 托盘悬停提示：不打开主窗时用户唯一能看到的状态，所以每次状态变化都刷。

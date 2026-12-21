@@ -51,6 +51,8 @@ export interface StateDto {
   twsRight: number | null;
   boxBattery: number | null;
   charging: boolean;
+  /** 充电状态是「插着 USB 线」推断出来的，而不是设备自报（本机 0xF2 无回包）。 */
+  chargingByCable: boolean;
   dialectV2: boolean;
   /** 系统音频端点采样率（协议里没有这个值，见 src-tauri/src/audio.rs）。 */
   sampleRateHz: number | null;
@@ -86,6 +88,39 @@ export interface MediaInfo {
   canPause: boolean;
   canNext: boolean;
   canPrev: boolean;
+  /** 当前播放位置（毫秒）。歌词同步靠它；读不到为 null。 */
+  positionMs: number | null;
+  /** 当前曲目总时长（毫秒）。 */
+  durationMs: number | null;
+  /**
+   * 读 `positionMs` 时的本地时钟（Unix 毫秒）。
+   *
+   * 前端用 `positionMs + (Date.now() - capturedAtMs)` 外推当前位置，所以 3 s 一次的
+   * 轮询也够用，歌词仍然按毫秒对齐（做法借鉴 oneincase/media-bridge 的 position_at）。
+   */
+  capturedAtMs: number;
+}
+
+/** 一行歌词（与 Rust `lyrics::LyricLine` 对齐）。 */
+export interface LyricLine {
+  atMs: number;
+  text: string;
+}
+
+/** 一份歌词（与 Rust `lyrics::Lyrics` 对齐）。 */
+export interface Lyrics {
+  path: string | null;
+  /** 是否有时间轴；false 表示纯文本歌词，只能整段显示。 */
+  synced: boolean;
+  /** LRC 头部 `[offset:]` 偏移（毫秒）。正值表示歌词整体晚出现。 */
+  offsetMs: number;
+  lines: LyricLine[];
+}
+
+/** 一条「动作 → 快捷键」绑定（与 Rust `settings::ShortcutBinding` 对齐）。 */
+export interface ShortcutBinding {
+  action: string;
+  accelerator: string;
 }
 
 /** 用户设置（与 Rust `settings::AppSettings` 对齐）。 */
@@ -110,6 +145,22 @@ export interface Settings {
   floatingWidth: number;
   /** 迷你窗高度（逻辑像素，150-420）。 */
   floatingHeight: number;
+  /** 附加快捷键绑定（用户 2026-12-21 第 7 条）。 */
+  shortcuts: ShortcutBinding[];
+  /** 主题强调色 `#rrggbb`；空串表示用内置配色。 */
+  accent: string;
+  /** 主窗背景图文件名（配置目录 backgrounds/ 下）；空串表示不用。 */
+  mainBackground: string;
+  /** 悬浮窗背景图文件名；空串表示保持默认透明。 */
+  floatingBackground: string;
+  /** 背景图暗化强度 0-90（%）。 */
+  backgroundDim: number;
+  /** 歌词目录（.lrc 文件所在）；空串表示不启用歌词。 */
+  lyricsDir: string;
+  /** 两窗都隐藏超过这么多分钟后回收页面资源（0 = 不回收）。 */
+  idleReclaimMinutes: number;
+  /** 充满电时弹提示。 */
+  chargeAlert: boolean;
 }
 
 /** 一台连过的耳机（与 Rust `settings::KnownDevice` 对齐）。 */
@@ -191,6 +242,7 @@ export const emptyState = (): StateDto => ({
   twsRight: null,
   boxBattery: null,
   charging: false,
+  chargingByCable: false,
   dialectV2: false,
   sampleRateHz: null,
   audioFormat: null,

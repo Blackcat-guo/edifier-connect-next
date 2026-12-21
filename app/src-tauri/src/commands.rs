@@ -41,6 +41,10 @@ pub struct AppState {
     /// 迷你窗当前尺寸（逻辑像素）。用标准库锁：`show_floating_only` 是同步函数，
     /// 托盘菜单与窗口命令都会调它，那里拿不到 tokio 的 async 锁。
     pub floating_dims: Arc<std::sync::Mutex<(u32, u32)>>,
+    /// 满电提示的「上膛」标记：未满电时为 true，跨到 100% 时消耗掉并发一次事件。
+    pub charge_alert_armed: Arc<std::sync::Mutex<bool>>,
+    /// 两窗都隐藏的起始时刻（用于「托盘-only 定时回收页面资源」）。
+    pub idle_since: Arc<std::sync::Mutex<Option<Instant>>>,
 }
 
 /// 给前端的设备状态（camelCase，与 types.ts 一一对应）。
@@ -82,6 +86,12 @@ pub struct StateDto {
     pub tws_right: Option<u8>,
     pub box_battery: Option<u8>,
     pub charging: bool,
+    /// 充电状态是不是「插着 USB 线」推断出来的（而不是设备自报）。
+    ///
+    /// 本机 W820NB 实测 `0xF2`（设备状态/充电位）**无回包**，所以拿不到设备自报的充电位；
+    /// 而插着数据线时耳机确实在被充电。界面上要把这两件事分开说，不能让用户以为
+    /// 是设备告诉我们的。
+    pub charging_by_cable: bool,
     pub dialect_v2: bool,
     /// 系统音频端点的采样率（需求 9）。协议里没有「当前采样率」命令，
     /// 只能读系统端点格式，语义边界见 `audio.rs` 顶部说明。
@@ -178,7 +188,7 @@ fn to_dto(
         countdown_label: countdown.map(|(_, l)| l),
         // 有线端点是独立事实：插着线就有，和蓝牙链路是否活着无关。
         wired_usb: wired.is_some(),
-        wired_audio_format: wired.map(|w| w.summary()),
+        wired_audio_format: wired.as_ref().map(|w| w.summary()),
         anc_name: anc_group
             .zip(snap.anc_level)
             .and_then(|(g, l)| edifier_core::tables::anc_name(g, l))
@@ -212,7 +222,10 @@ fn to_dto(
         tws_left: snap.device_state.map(|s| s.left),
         tws_right: snap.device_state.map(|s| s.right),
         box_battery: snap.device_state.map(|s| s.battery),
-        charging: snap.device_state.map(|s| s.charging).unwrap_or(false),
+        // 设备自报优先；拿不到（本机 0xF2 无回包）且插着 USB 线时，按「正在充电」显示，
+        // 但用 `charging_by_cable` 标出这是推断值。
+        charging: snap.device_state.map(|s| s.charging).unwrap_or(false) || wired.is_some(),
+        charging_by_cable: snap.device_state.is_none() && wired.is_some(),
         dialect_v2: matches!(dialect, Dialect::V2),
     }
 }
@@ -349,6 +362,113 @@ pub async fn get_codec_status() -> Result<CodecStatus, String> {
 #[tauri::command]
 pub async fn get_media_info() -> crate::media::MediaInfo {
     crate::media::snapshot().await
+}
+
+/// 读当前这首歌的歌词（悬浮窗歌词显示，用户 2026-12-21 第 5 条）。
+///
+/// 目录来自设置；标题/歌手取当前 SMTC 会话。没配目录、没找到文件都返回空歌词
+/// （不是错误）——界面据此显示「未找到歌词」，而不是弹红条。
+#[tauri::command]
+pub async fn get_lyrics(state: State<'_, AppState>) -> Result<crate::lyrics::Lyrics, String> {
+    let dir = state.settings.lock().await.lyrics_dir.clone();
+    if dir.trim().is_empty() {
+        return Ok(crate::lyrics::Lyrics::default());
+    }
+    let info = crate::media::snapshot().await;
+    let Some(title) = info.title else {
+        return Ok(crate::lyrics::Lyrics::default());
+    };
+    let path = std::path::PathBuf::from(dir.trim());
+    if !path.is_dir() {
+        return Err(format!("歌词目录不存在：{}", path.display()));
+    }
+    Ok(crate::lyrics::load(&path, &title, info.artist.as_deref()))
+}
+
+/// 把一张本地图片复制进配置目录的 `backgrounds/`，返回落地文件名。
+///
+/// 为什么要复制而不是直接用原路径：原文件可能被移动/删除，界面就会突然失去背景。
+/// 复制到自己的目录里，卸载应用时一起清掉。
+#[tauri::command]
+pub async fn import_background(
+    state: State<'_, AppState>,
+    path: String,
+) -> Result<String, String> {
+    let src = std::path::PathBuf::from(path.trim());
+    if !src.is_file() {
+        return Err(format!("不是文件：{}", src.display()));
+    }
+    let ext = src
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .ok_or_else(|| "图片没有扩展名，无法判断格式".to_string())?;
+    const ALLOWED: [&str; 5] = ["png", "jpg", "jpeg", "webp", "bmp"];
+    if !ALLOWED.contains(&ext.as_str()) {
+        return Err(format!("只支持 png/jpg/webp/bmp，收到 .{ext}"));
+    }
+    let bytes = std::fs::read(&src).map_err(|e| format!("读图片失败：{e}"))?;
+    // 20 MB 上限：背景图不需要更大，太大只会让窗口启动变慢。
+    if bytes.len() > 20 * 1024 * 1024 {
+        return Err(format!(
+            "图片太大（{:.1} MB），请用 20 MB 以内的图",
+            bytes.len() as f64 / 1048576.0
+        ));
+    }
+    let dir = state.config_dir.join("backgrounds");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("创建背景目录失败：{e}"))?;
+    // 用内容哈希命名：同一张图重复导入不会堆垃圾，不同图也不会互相覆盖。
+    let digest = {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        bytes.hash(&mut h);
+        h.finish()
+    };
+    let name = format!("{digest:016x}.{ext}");
+    std::fs::write(dir.join(&name), &bytes).map_err(|e| format!("保存背景图失败：{e}"))?;
+    Ok(name)
+}
+
+/// 读背景图并返回 data URL（前端直接塞 `background-image`）。
+///
+/// 不走 `asset:` 协议：那需要额外开权限与作用域，data URL 对几 MB 的图完全够用，
+/// 也不用担心路径穿越。
+#[tauri::command]
+pub async fn read_background(
+    state: State<'_, AppState>,
+    name: String,
+) -> Result<Option<String>, String> {
+    if name.trim().is_empty() {
+        return Ok(None);
+    }
+    // 只接受自己写进去的命名格式，杜绝 `../` 之类的路径穿越。
+    let safe = name
+        .chars()
+        .all(|c| c.is_ascii_hexdigit() || c == '.');
+    if !safe || name.contains("..") {
+        return Err(format!("背景图文件名不合法：{name}"));
+    }
+    let path = state.config_dir.join("backgrounds").join(&name);
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("读背景图失败：{e}")),
+    };
+    let mime = match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("jpg") | Some("jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("bmp") => "image/bmp",
+        _ => "application/octet-stream",
+    };
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    Ok(Some(format!("data:{mime};base64,{encoded}")))
 }
 
 /// 控制当前媒体会话：`toggle` / `play` / `pause` / `next` / `previous`。
@@ -685,6 +805,9 @@ pub async fn get_state(state: State<'_, AppState>) -> Result<StateDto, String> {
         if let Some(w) = crate::audio::wired_usb() {
             dto.wired_usb = true;
             dto.wired_audio_format = Some(w.summary());
+            // 插着线就是在充电：未连接时也要把充电状态说清楚（用户 2026-12-21 第 2 条）。
+            dto.charging = true;
+            dto.charging_by_cable = true;
         }
         return Ok(dto);
     };
@@ -1150,9 +1273,13 @@ fn place_floating(app: &AppHandle, win: &tauri::WebviewWindow) -> Result<(), Str
 /// `WebviewWindowBuilder::build` 会阻塞（2026-10-27 实测页面挂起）。
 /// 因此前端把 ✕ 改成 hide，而不是 close，保证窗口对象一直在。
 fn show_floating_only(app: &AppHandle) -> Result<bool, String> {
-    let win = app
-        .get_webview_window("floating")
-        .ok_or_else(|| "悬浮窗未创建（请重启应用）".to_string())?;
+    // 空闲回收可能已经把窗口销毁了：先按配置重建，再走正常的显示流程。
+    crate::reclaim::ensure_window(app, crate::reclaim::FLOATING, false);
+    let Some(win) = app.get_webview_window("floating") else {
+        // 刚发起重建时窗口还没建好（主线程排队）。这不是错误：告诉调用方「稍后再看」。
+        eprintln!("[floating] 窗口正在重建，稍后自动显示");
+        return Ok(true);
+    };
     // 显式定尺寸：只靠 tauri.conf.json 时本机实测会出现「配置 184、运行时 154」的漂移，
     // 媒体行会被挤到窗口外。show 前后各设一次，见 `apply_floating_size` 注释。
     let (w, h) = floating_dims(app);
@@ -1174,9 +1301,12 @@ fn show_floating_only(app: &AppHandle) -> Result<bool, String> {
 
 /// 只显示主窗、把迷你窗藏起来。
 fn show_main_only(app: &AppHandle) -> Result<bool, String> {
-    let main = app
-        .get_webview_window("main")
-        .ok_or_else(|| "主窗未创建".to_string())?;
+    // 同 `show_floating_only`：窗口可能已被空闲回收销毁，先重建。
+    crate::reclaim::ensure_window(app, crate::reclaim::MAIN, false);
+    let Some(main) = app.get_webview_window("main") else {
+        eprintln!("[main] 窗口正在重建，稍后自动显示");
+        return Ok(true);
+    };
     main.show().map_err(|e| format!("显示主窗失败：{e}"))?;
     #[cfg(desktop)]
     let _ = main.unminimize();
@@ -1370,10 +1500,11 @@ pub async fn set_settings(
     let old = state.settings.lock().await.clone();
     crate::settings::save(&state.config_dir, &settings)?;
 
-    let shortcut_changed = settings.floating_shortcut != old.floating_shortcut;
+    let shortcut_changed = settings.floating_shortcut != old.floating_shortcut
+        || settings.shortcuts != old.shortcuts;
     if shortcut_changed {
-        if let Err(e) = crate::register_floating_shortcut(&app, &settings.floating_shortcut) {
-            let rollback = crate::register_floating_shortcut(&app, &old.floating_shortcut);
+        if let Err(e) = crate::register_shortcuts(&app, &settings) {
+            let rollback = crate::register_shortcuts(&app, &old);
             crate::settings::save(&state.config_dir, &old).ok();
             return Err(match rollback {
                 Ok(()) => format!("{e}（已恢复原快捷键 {}）", old.floating_shortcut),
@@ -1392,7 +1523,7 @@ pub async fn set_settings(
             crate::settings::save(&state.config_dir, &old).ok();
             let mut note = String::new();
             if shortcut_changed {
-                if let Err(r) = crate::register_floating_shortcut(&app, &old.floating_shortcut) {
+                if let Err(r) = crate::register_shortcuts(&app, &old) {
                     note = format!("；快捷键也没能退回 {}：{r}", old.floating_shortcut);
                 }
             }
@@ -1401,7 +1532,30 @@ pub async fn set_settings(
     }
 
     *state.settings.lock().await = settings.clone();
+    // 两个窗口各自持有一份前端 settings。主窗改了设置（背景图、歌词目录、强调色）后
+    // 悬浮窗不会自己知道，必须广播一次——否则「设置了却不生效」看起来就是 bug。
+    app.emit("settings-changed", settings.clone()).ok();
     Ok(settings)
+}
+
+/// 系统当前是不是浅色外观。只给「切换主题」快捷键在 `system` 档下判断用：
+/// 前端 `applyTheme` 才是真正的解析者，这里只在后端需要一个当前值时才查。
+pub fn system_prefers_light() -> bool {
+    #[cfg(windows)]
+    {
+        use winreg::enums::HKEY_CURRENT_USER;
+        use winreg::RegKey;
+        // `AppsUseLightTheme`：0 = 深色，1 = 浅色；键不存在时按深色处理（与默认主题一致）。
+        RegKey::predef(HKEY_CURRENT_USER)
+            .open_subkey(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")
+            .and_then(|k| k.get_value::<u32, _>("AppsUseLightTheme"))
+            .map(|v| v == 1)
+            .unwrap_or(false)
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// 升级渠道信息（需求 14 预留）。只回配置与版本，不做网络请求——

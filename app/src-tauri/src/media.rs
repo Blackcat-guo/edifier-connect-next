@@ -30,6 +30,17 @@ pub struct MediaInfo {
     pub can_pause: bool,
     pub can_next: bool,
     pub can_prev: bool,
+    /// 当前播放位置（毫秒，来自 SMTC 时间轴）。读不到为 `None`。
+    /// 歌词同步靠它：`Position` 是系统给媒体浮层的同一个值，不需要另开通道。
+    pub position_ms: Option<u64>,
+    /// 当前曲目总时长（毫秒）。读不到为 `None`。
+    pub duration_ms: Option<u64>,
+    /// 读这个位置时的本地时钟（Unix 毫秒）。
+    ///
+    /// 前端按 `position_ms + (now - captured_at_ms)` 外推，就不必为歌词把轮询调密
+    /// （3 s 一次就够，界面仍然按毫秒对齐）。做法借鉴 `oneincase/media-bridge` 的
+    /// `Playback::position_at()`：轮询只给锚点，位置由消费端自己算。
+    pub captured_at_ms: u64,
 }
 
 /// 媒体控制动作。解析成功后才会去碰系统会话。
@@ -253,6 +264,26 @@ mod win {
                 .and_then(|c| f(c).ok())
                 .unwrap_or(false)
         };
+        let timeline = session.GetTimelineProperties().ok();
+        // TimeSpan 的单位是 100 ns，换算成毫秒。
+        let ms = |ts: windows::Foundation::TimeSpan| -> u64 {
+            let ticks = ts.Duration as i64;
+            if ticks <= 0 {
+                0
+            } else {
+                (ticks as u64) / 10_000
+            }
+        };
+        let position_ms = timeline
+            .as_ref()
+            .and_then(|t| t.Position().ok())
+            .map(ms)
+            .filter(|v| *v > 0);
+        let duration_ms = timeline
+            .as_ref()
+            .and_then(|t| t.EndTime().ok())
+            .map(ms)
+            .filter(|v| *v > 0);
         Ok(MediaInfo {
             available: true,
             title: props.Title().ok().and_then(non_empty),
@@ -264,7 +295,19 @@ mod win {
             can_pause: can(|c| c.IsPauseEnabled()),
             can_next: can(|c| c.IsNextEnabled()),
             can_prev: can(|c| c.IsPreviousEnabled()),
+            position_ms,
+            duration_ms,
+            captured_at_ms: now_unix_ms(),
         })
+    }
+
+    /// 本地时钟（Unix 毫秒）。用系统时间而不是 Instant：前端要拿它和自己的
+    /// `Date.now()` 相减，两边必须同一时钟基准。
+    fn now_unix_ms() -> u64 {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0)
     }
 
     pub async fn control(action: MediaAction) -> Result<(), String> {

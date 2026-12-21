@@ -8,6 +8,9 @@
     snap,
     busy,
     media,
+    lyric,
+    background,
+    backgroundDim,
     floatingWidth,
     floatingHeight,
     onsetanc,
@@ -20,6 +23,12 @@
     busy: boolean;
     /// 系统媒体会话（Windows SMTC）；Android 为 null。
     media: import("../lib/types").MediaInfo | null;
+    /// 当前该显示的歌词行（由 App.svelte 按 SMTC 播放位置算好）；null = 不显示。
+    lyric: string | null;
+    /// 背景图 data URL；null = 保持透明（默认）。
+    background: string | null;
+    /// 背景图之上的暗化强度（%）。
+    backgroundDim: number;
     floatingWidth: number;
     floatingHeight: number;
     onsetanc: (level: number, progress: number | null) => void;
@@ -91,8 +100,19 @@
   class="floating-root flex h-full flex-col"
   data-tier={tier}
   data-vh={vh}
-  style="gap:{D.gap}px; padding:{D.padTop}px {D.padX}px {D.padBottom}px;"
+  data-bg={background ? "1" : undefined}
+  style="gap:{D.gap}px; padding:{D.padTop}px {D.padX}px {D.padBottom}px;{background
+    ? ` background-image: url(${background}); background-size: cover; background-position: center;`
+    : ''}"
 >
+  <!-- 背景图之上的暗化层：保证文字在任意照片上都读得清。没有背景图时不渲染。 -->
+  {#if background}
+    <div
+      class="pointer-events-none absolute inset-0 rounded-[inherit]"
+      style="background: rgba(0,0,0,{backgroundDim / 100});"
+      aria-hidden="true"
+    ></div>
+  {/if}
   <div class="drag-bar flex items-center justify-between gap-2" data-tauri-drag-region>
     <span
       class="glow-title font-semibold tracking-[-0.01em]"
@@ -164,6 +184,19 @@
       </div>
     </div>
   </div>
+
+  <!-- 歌词（用户 2026-12-21 第 5 条）：显示当前这一句，随播放位置走。
+       没有歌词时不占位——迷你窗高度本来就紧。 -->
+  {#if lyric}
+    <div
+      id="float-lyric"
+      class="truncate text-center font-medium tracking-[-0.01em]"
+      style="font-size:{D.pill + 1}px; color: var(--accent);"
+      title={lyric}
+    >
+      {lyric}
+    </div>
+  {/if}
 
   <!-- 系统媒体（Windows SMTC）：迷你窗口里直接放上一首/播放/下一首 -->
   <div class="flex items-center" style="gap:{Math.max(2, D.pillGap - 1)}px" aria-label="媒体播放控制">
