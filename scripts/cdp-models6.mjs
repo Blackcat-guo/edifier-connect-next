@@ -1,0 +1,18 @@
+const list = await (await fetch("http://127.0.0.1:9333/json/list")).json();
+const t = list.find((x) => x.url === "http://localhost:1421/");
+const ws = new WebSocket(t.webSocketDebuggerUrl);
+let id = 0; const pending = new Map(); const logs = [];
+ws.addEventListener("message", (e) => { const m = JSON.parse(e.data); if (m.method === "Runtime.consoleAPICalled" || m.method === "Runtime.exceptionThrown") logs.push(JSON.stringify(m.params).slice(0, 300)); if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); } });
+await new Promise((r) => ws.addEventListener("open", r));
+const send = (method, params) => new Promise((res) => { const mid = ++id; pending.set(mid, res); ws.send(JSON.stringify({ id: mid, method, params })); });
+await send("Runtime.enable", {});
+await send("Page.enable", {});
+await send("Page.reload", { ignoreCache: false });
+await new Promise((r) => setTimeout(r, 6000));
+const ev = async (expr) => (await send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true, userGesture: true })).result?.result?.value;
+console.log("bodyHasTitle", await ev(`document.body.innerText.includes("我的设备")`));
+console.log("click", await ev(`(() => { const b = document.getElementById("btn-support-models"); if (!b) return "no button"; b.dispatchEvent(new MouseEvent("click", { bubbles: true })); return "clicked"; })()`));
+await new Promise((r) => setTimeout(r, 600));
+console.log("after", await ev(`JSON.stringify({ input: !!document.getElementById("inp-model-query"), label: document.getElementById("btn-support-models")?.innerText })`));
+console.log("logs", logs.slice(-5).join("\n"));
+ws.close();

@@ -1,0 +1,14 @@
+const list = await (await fetch("http://127.0.0.1:9333/json/list")).json();
+const t = list.find((x) => x.url === "http://localhost:1421/");
+const ws = new WebSocket(t.webSocketDebuggerUrl);
+let id = 0; const pending = new Map();
+ws.addEventListener("message", (e) => { const m = JSON.parse(e.data); if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); } });
+await new Promise((r) => ws.addEventListener("open", r));
+const send = (m2, p) => new Promise((res) => { const mid = ++id; pending.set(mid, res); ws.send(JSON.stringify({ id: mid, method: m2, params: p })); });
+const ev = async (expr) => (await send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true, userGesture: true })).result?.result?.value;
+const GOOD = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const call = (url, sha, version) => `window.__TAURI_INTERNALS__.invoke("install_update", ${JSON.stringify({ url, sha256: sha, version })}).then(() => "UNEXPECTED_OK").catch(e => "ERR " + e)`;
+console.log("zip:", await ev(call("https://x/a.zip", GOOD, "9.9.9")));
+console.log("msi 无后缀:", await ev(call("https://x/a", GOOD, "9.9.9")));
+console.log("exe 合法形状但不可达（应停在下载阶段报 curl 错）:", await ev(call("https://127.0.0.1:9/a.exe", GOOD, "9.9.9")));
+ws.close();

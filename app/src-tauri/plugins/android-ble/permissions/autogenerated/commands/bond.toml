@@ -1,0 +1,13 @@
+# Automatically generated - DO NOT EDIT!
+
+"$schema" = "../../schemas/schema.json"
+
+[[permission]]
+identifier = "allow-bond"
+description = "Enables the bond command without any pre-configured scope."
+commands.allow = ["bond"]
+
+[[permission]]
+identifier = "deny-bond"
+description = "Denies the bond command without any pre-configured scope."
+commands.deny = ["bond"]

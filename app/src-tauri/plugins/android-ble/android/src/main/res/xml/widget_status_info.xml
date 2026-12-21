@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- 小组件元数据：4x2 格；updatePeriodMillis=0 表示不让系统定时唤醒，
+     刷新由点击「刷新」或应用内状态变化主动触发（后台定时唤醒会白白耗电）。 -->
+<appwidget-provider xmlns:android="http://schemas.android.com/apk/res/android"
+    android:initialLayout="@layout/widget_status"
+    android:minWidth="180dp"
+    android:minHeight="70dp"
+    android:resizeMode="horizontal|vertical"
+    android:targetCellWidth="4"
+    android:targetCellHeight="2"
+    android:updatePeriodMillis="0"
+    android:widgetCategory="home_screen" />

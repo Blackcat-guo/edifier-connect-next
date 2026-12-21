@@ -1,0 +1,309 @@
+    /// 交给工作线程执行的一条 BLE 指令。
+    enum Cmd {
+        Write {
+            data: Vec<u8>,
+            ack: tokio::sync::oneshot::Sender<Result<()>>,
+        },
+        Shutdown,
+    }
+
+    /// 建链完成后由工作线程长期持有的 WinRT 对象。
+    ///
+    /// 为什么必须单独一个线程持有：本机实测（2026-10-23）把 `GattCharacteristic`
+    /// 从「创建它的单线程运行时」带走、在别处（应用里 300ms 泵循环）使用，写入会
+    /// 持续返回 `HRESULT(0x80000013)`（对象已释放）。连接当下能写、随后全失败，
+    /// 就是这个原因。解决办法不是重试，而是让「创建对象」和「使用对象」始终在
+    /// 同一个常驻线程 + 同一个运行时里。
+    struct Devices {
+        write: GattCharacteristic,
+        notify: GattCharacteristic,
+        session: GattSession,
+        token: i64,
+    }
+
+    /// 建链入口的两种取设备方式。
+    enum Start {
+        /// 按地址直接取设备（设备在广播/已配对都行）。
+        Auto(u64, Option<(Uuid, Uuid, Uuid)>),
+        /// 从「系统已登记的 LE 记录」取设备（不要求正在广播）。
+        Paired(u64),
+    }
+
+    /// 对外只暴露一个句柄：所有 WinRT 调用都转发给专属工作线程。
+    pub struct Link {
+        name: String,
+        mac: u64,
+        tx: tokio::sync::mpsc::UnboundedSender<Cmd>,
+        connected: Arc<AtomicBool>,
+        rx: Arc<Mutex<VecDeque<Chunk>>>,
+    }
+
+    impl Link {
+        /// 按「已知型号的三元组」建链（UUID 来自产品库）。
+        pub async fn connect(
+            mac: u64,
+            service: Uuid,
+            notify_uuid: Uuid,
+            write_uuid: Uuid,
+        ) -> Result<Self> {
+            Self::start(Start::Auto(mac, Some((service, notify_uuid, write_uuid)))).await
+        }
+
+        /// 不知道型号时建链：服务/特征都按漫步者的 UUID 规律现场发现。
+        ///
+        /// 为什么需要它：BLE 广播里只带名字（本机为 `EDIFIER BLE`）与厂商数据，
+        /// **不带型号**；而插着 USB 线时（有线音频在用）耳机只保留这条 BLE 通道，
+        /// 型号根本问不到。此时按「服务 UUID 后缀固定」发现比猜型号可靠。
+        pub async fn connect_edifier(mac: u64) -> Result<Self> {
+            Self::start(Start::Auto(mac, None)).await
+        }
+
+        /// 走「系统已登记的 LE 设备」建链：**不要求设备正在广播**。
+        ///
+        /// 这是 EDC-Lite（btleplug）当年能连上的真实原因：它按 `DeviceInformation`
+        /// 枚举已配对设备再 `FromIdAsync`，而 `FromBluetoothAddressAsync` 在设备
+        /// 不广播时返回 null。本机实测：耳机插着 USB 线、既不广播、经典链路也断，
+        /// 但系统里仍有它的 LE 记录。
+        pub async fn connect_paired(mac: u64) -> Result<Self> {
+            Self::start(Start::Paired(mac)).await
+        }
+
+        async fn start(start: Start) -> Result<Self> {
+            let rx: Arc<Mutex<VecDeque<Chunk>>> = Arc::new(Mutex::new(VecDeque::new()));
+            let connected = Arc::new(AtomicBool::new(true));
+            let (tx, mut cmd_rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
+            let (init_tx, init_rx) = tokio::sync::oneshot::channel::<Result<(String, u64)>>();
+
+            let sink = rx.clone();
+            let flag = connected.clone();
+            std::thread::Builder::new()
+                .name("winble-gatt".into())
+                .spawn(move || {
+                    let rt = match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => rt,
+                        Err(x) => {
+                            let _ = init_tx.send(Err(e(format!("建 BLE 运行时失败：{x}"))));
+                            return;
+                        }
+                    };
+                    rt.block_on(async move {
+                        let opened = open(start, sink).await;
+                        let (dev, mac, name) = match opened {
+                            Ok(v) => v,
+                            Err(x) => {
+                                let _ = init_tx.send(Err(x));
+                                return;
+                            }
+                        };
+                        flag.store(true, Ordering::Relaxed);
+                        if init_tx.send(Ok((name, mac))).is_err() {
+                            teardown(dev);
+                            return;
+                        }
+                        while let Some(cmd) = cmd_rx.recv().await {
+                            match cmd {
+                                Cmd::Write { data, ack } => {
+                                    let res = write_all(&dev.write, &data).await;
+                                    if res.is_err() {
+                                        flag.store(false, Ordering::Relaxed);
+                                    }
+                                    let _ = ack.send(res);
+                                }
+                                Cmd::Shutdown => break,
+                            }
+                        }
+                        teardown(dev);
+                    });
+                })
+                .map_err(|x| e(format!("启动 BLE 工作线程失败：{x}")))?;
+
+            let (name, mac) = match init_rx.await {
+                Ok(Ok(v)) => v,
+                Ok(Err(x)) => return Err(x),
+                Err(_) => return Err(e("BLE 工作线程未回报建链结果")),
+            };
+
+            Ok(Self {
+                name,
+                mac,
+                tx,
+                connected,
+                rx,
+            })
+        }
+
+        pub fn name(&self) -> &str {
+            &self.name
+        }
+
+        pub fn mac(&self) -> u64 {
+            self.mac
+        }
+
+        pub fn is_connected(&self) -> bool {
+            self.connected.load(Ordering::Relaxed)
+        }
+
+        pub async fn send(&self, data: &[u8]) -> Result<()> {
+            let (ack, wait) = tokio::sync::oneshot::channel();
+            self.tx
+                .send(Cmd::Write {
+                    data: data.to_vec(),
+                    ack,
+                })
+                .map_err(|_| e("BLE 工作线程已退出，无法发送"))?;
+            wait.await.map_err(|_| e("BLE 工作线程已退出，未拿到写入结果"))?
+        }
+
+        pub fn drain(&self) -> Vec<Chunk> {
+            match self.rx.lock() {
+                Ok(mut q) => q.drain(..).collect(),
+                Err(_) => Vec::new(),
+            }
+        }
+
+        pub fn disconnect(&mut self) {
+            self.connected.store(false, Ordering::Relaxed);
+            // 工作线程收到后自行摘订阅、关会话；失败只说明线程已经退出。
+            let _ = self.tx.send(Cmd::Shutdown);
+        }
+    }
+
+    /// 在工作线程上完成整条建链流程，返回（对象、MAC、名字）。
+    async fn open(
+        start: Start,
+        sink: Arc<Mutex<VecDeque<Chunk>>>,
+    ) -> Result<(Devices, u64, String)> {
+        init_com();
+        let (dev, mac, uuids) = match start {
+            Start::Auto(mac, uuids) => {
+                let op = BluetoothLEDevice::FromBluetoothAddressAsync(mac)
+                    .map_err(|x| e(format!("构造取设备操作失败：{x}")))?;
+                let dev = wait_op(op).await?;
+                (dev, mac, uuids)
+            }
+            Start::Paired(mac) => (acquire_paired(mac).await?, mac, None),
+        };
+
+        let name = dev.Name().map(|s| s.to_string()).unwrap_or_default();
+        let has_id = dev.BluetoothDeviceId().is_ok();
+        if name.is_empty() && !has_id {
+            return Err(e(format!(
+                "{} 不存在（未配对或不在范围）",
+                super::format_mac(mac)
+            )));
+        }
+
+        // 坑 2：先踢一次配对把 GATT 缓存打开，成败都继续。
+        if let Ok(di) = dev.DeviceInformation() {
+            if let Ok(pairing) = di.Pairing() {
+                if let Ok(op) = pairing.PairAsync() {
+                    let _ = wait_op(op).await;
+                }
+            }
+        }
+
+        // 坑 3：维持连接。
+        let device_id = dev
+            .BluetoothDeviceId()
+            .map_err(|x| e(format!("取 BluetoothDeviceId 失败：{x}")))?;
+        let session = wait_op(
+            GattSession::FromDeviceIdAsync(&device_id)
+                .map_err(|x| e(format!("建 GattSession 失败：{x}")))?,
+        )
+        .await?;
+        let _ = session.SetMaintainConnection(true);
+
+        let (notify, write) = match uuids {
+            Some((service, notify_uuid, write_uuid)) => {
+                let svc = find_service(&dev, service).await?;
+                find_characteristics(&svc, notify_uuid, write_uuid).await?
+            }
+            None => {
+                let svc = find_edifier_service(&dev).await?;
+                find_edifier_characteristics(&svc).await?
+            }
+        };
+
+        let handler = TypedEventHandler::<GattCharacteristic, GattValueChangedEventArgs>::new(
+            move |_c, args| {
+                let Some(args) = args.as_ref() else {
+                    return Ok(());
+                };
+                let Ok(buf) = args.CharacteristicValue() else {
+                    return Ok(());
+                };
+                let Ok(reader) = windows::Storage::Streams::DataReader::FromBuffer(&buf) else {
+                    return Ok(());
+                };
+                let len = buf.Length().unwrap_or(0) as usize;
+                let mut bytes = vec![0u8; len];
+                if reader.ReadBytes(&mut bytes).is_ok() {
+                    if let Ok(mut q) = sink.lock() {
+                        q.push_back(bytes);
+                    }
+                }
+                Ok(())
+            },
+        );
+        let token = notify
+            .ValueChanged(&handler)
+            .map_err(|x| e(format!("订阅通知失败：{x}")))?;
+        let cccd = wait_op(
+            notify
+                .WriteClientCharacteristicConfigurationDescriptorAsync(
+                    GattClientCharacteristicConfigurationDescriptorValue::Notify,
+                )
+                .map_err(|x| e(format!("写 CCCD 失败：{x}")))?,
+        )
+        .await?;
+        if cccd != GattCommunicationStatus::Success {
+            return Err(e(format!("写 CCCD 未成功：{cccd:?}")));
+        }
+
+        Ok((
+            Devices {
+                write,
+                notify,
+                session,
+                token,
+            },
+            mac,
+            name,
+        ))
+    }
+
+    async fn write_all(write: &GattCharacteristic, data: &[u8]) -> Result<()> {
+        let buf = CryptographicBuffer::CreateFromByteArray(data)
+            .map_err(|x| e(format!("构造写缓冲失败：{x}")))?;
+        let res = wait_op(
+            write
+                .WriteValueWithResultAsync(&buf)
+                .map_err(|x| e(format!("写入失败：{x}")))?,
+        )
+        .await?;
+        let status = res.Status().unwrap_or(GattCommunicationStatus::Unreachable);
+        if status != GattCommunicationStatus::Success {
+            return Err(e(format!("写入未成功（{status:?}）")));
+        }
+        Ok(())
+    }
+
+    fn teardown(dev: Devices) {
+        let _ = dev.notify.RemoveValueChanged(dev.token);
+        // Drop 里不能 await：发起后即丢弃，Windows 会在会话关闭时自己收尾。
+        if let Ok(op) = dev
+            .notify
+            .WriteClientCharacteristicConfigurationDescriptorAsync(
+                GattClientCharacteristicConfigurationDescriptorValue::None,
+            )
+        {
+            drop(op);
+        }
+        let _ = dev.session.SetMaintainConnection(false);
+        let _ = dev.session.Close();
+    }
+}

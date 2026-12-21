@@ -1,0 +1,284 @@
+//! Windows 系统媒体信息与控制（SMTC = System Media Transport Controls）。
+//!
+//! 为什么用它：Windows 没有给第三方应用「读当前播放器歌名」的通用公开 API，
+//! 但 `Windows.Media.Control` 是系统给媒体浮层用的官方接口（Win11 音量面板那个），
+//! 能读到当前会话的标题/歌手/来源与播放状态，并可以发 play/pause/next/prev。
+//! 这里只做「媒体信息 + 播放控制」，不碰歌词来源（需求 17 的前置条件之一）。
+//!
+//! 事实边界：
+//! - 只有 Windows 有 SMTC；Android 返回 `available=false`。
+//! - 没有活动会话是正常状态（不是错误），不写日志、不刷屏。
+//! - 播放器可以拒绝控制（`TryPlayAsync` 返回 false），如实报错，不假装成功。
+//! - WinRT 异步不是 `Send`：与 `ble.rs` 同一手法，整段丢进 `spawn_blocking` +
+//!   单线程运行时，只把纯数据带回。
+
+use serde::Serialize;
+
+/// 当前媒体会话快照（对应前端 `MediaInfo`）。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MediaInfo {
+    /// 是否读到了活动会话。false 时其余字段都没有意义。
+    pub available: bool,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    /// 来源应用 AUMID，例如 `SpotifyAB.SpotifyMusic_zpdnekdrzrea0!Spotify`。
+    pub source_app: Option<String>,
+    pub playing: bool,
+    pub can_play: bool,
+    pub can_pause: bool,
+    pub can_next: bool,
+    pub can_prev: bool,
+}
+
+/// 媒体控制动作。解析成功后才会去碰系统会话。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaAction {
+    Toggle,
+    Play,
+    Pause,
+    Next,
+    Previous,
+}
+
+impl MediaAction {
+    /// 只接受固定几个动作名，未知动作直接报错（不把任意字符串传给系统）。
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "toggle" => Ok(MediaAction::Toggle),
+            "play" => Ok(MediaAction::Play),
+            "pause" => Ok(MediaAction::Pause),
+            "next" => Ok(MediaAction::Next),
+            "previous" | "prev" => Ok(MediaAction::Previous),
+            other => Err(format!(
+                "未知的媒体控制动作「{other}」，只接受 toggle/play/pause/next/previous"
+            )),
+        }
+    }
+}
+
+/// 读当前媒体会话。没有活动会话返回 `MediaInfo::default()`。
+pub async fn snapshot() -> MediaInfo {
+    #[cfg(windows)]
+    {
+        return tokio::task::spawn_blocking(|| {
+            let Ok(rt) = single_thread_runtime() else {
+                return MediaInfo::default();
+            };
+            rt.block_on(async {
+                win::init_com();
+                match win::read().await {
+                    Ok(info) => info,
+                    Err(e) => {
+                        // 没有会话是常态，read() 用 Ok(default) 表示；走到这里才是异常。
+                        eprintln!("[media] 读取系统媒体信息失败：{e}");
+                        MediaInfo::default()
+                    }
+                }
+            })
+        })
+        .await
+        .unwrap_or_default();
+    }
+    #[cfg(not(windows))]
+    {
+        MediaInfo::default()
+    }
+}
+
+/// 执行一次媒体控制。没有会话/播放器拒绝都会返回中文错误。
+pub async fn control(action: &str) -> Result<(), String> {
+    let action = MediaAction::parse(action)?;
+    #[cfg(windows)]
+    {
+        return tokio::task::spawn_blocking(move || {
+            let rt = single_thread_runtime()?;
+            rt.block_on(async {
+                win::init_com();
+                win::control(action).await
+            })
+        })
+        .await
+        .map_err(|e| format!("媒体控制任务失败：{e}"))?;
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = action;
+        Err("当前平台未实现系统媒体控制（仅 Windows 提供 SMTC）".into())
+    }
+}
+
+#[cfg(windows)]
+fn single_thread_runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| format!("建单线程运行时失败：{e}"))
+}
+
+#[cfg(windows)]
+mod win {
+    use super::{MediaAction, MediaInfo};
+    use windows::Media::Control::{
+        GlobalSystemMediaTransportControlsSession,
+        GlobalSystemMediaTransportControlsSessionManager,
+        GlobalSystemMediaTransportControlsSessionPlaybackStatus,
+    };
+    use windows::Win32::System::Com::{CoInitializeEx, COINIT_MULTITHREADED};
+    use windows_future::{AsyncStatus, IAsyncOperation};
+
+    pub fn init_com() {
+        // 幂等：已初始化时返回 S_FALSE / RPC_E_CHANGED_MODE，均可忽略。
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+        }
+    }
+
+    /// 等一个 WinRT 异步操作（与 winble 同一手法：必须把 IAsyncOperation 消费掉）。
+    async fn wait_op<T: windows::core::RuntimeType + 'static>(
+        op: IAsyncOperation<T>,
+    ) -> Result<T, String> {
+        loop {
+            match op.Status() {
+                Ok(AsyncStatus::Completed) => {
+                    return op.GetResults().map_err(|e| format!("取异步结果失败：{e}"));
+                }
+                Ok(AsyncStatus::Canceled) => return Err("异步操作被取消".into()),
+                Ok(AsyncStatus::Error) => {
+                    let code = op
+                        .ErrorCode()
+                        .map(|c| format!("{c:?}"))
+                        .unwrap_or_else(|_| "未知".into());
+                    return Err(format!("异步操作出错：{code}"));
+                }
+                Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+                Err(e) => return Err(format!("读异步状态失败：{e}")),
+            }
+        }
+    }
+
+    fn non_empty(value: windows::core::HSTRING) -> Option<String> {
+        let text = value.to_string();
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        }
+    }
+
+    async fn current_session() -> Result<Option<GlobalSystemMediaTransportControlsSession>, String>
+    {
+        let manager = wait_op(
+            GlobalSystemMediaTransportControlsSessionManager::RequestAsync()
+                .map_err(|e| format!("申请媒体会话管理器失败：{e}"))?,
+        )
+        .await?;
+        match manager.GetCurrentSession() {
+            Ok(session) => Ok(Some(session)),
+            // 没有正在播放/暂停的媒体会话：正常状态，不算错误。
+            Err(_) => Ok(None),
+        }
+    }
+
+    pub async fn read() -> Result<MediaInfo, String> {
+        let Some(session) = current_session().await? else {
+            return Ok(MediaInfo::default());
+        };
+        let props = wait_op(
+            session
+                .TryGetMediaPropertiesAsync()
+                .map_err(|e| format!("读取媒体属性失败：{e}"))?,
+        )
+        .await?;
+        let playback = session
+            .GetPlaybackInfo()
+            .map_err(|e| format!("读取播放状态失败：{e}"))?;
+        let status = playback
+            .PlaybackStatus()
+            .map_err(|e| format!("读取播放状态值失败：{e}"))?;
+        let controls = playback.Controls().ok();
+        let can = |f: fn(&windows::Media::Control::GlobalSystemMediaTransportControlsSessionPlaybackControls) -> windows::core::Result<bool>| {
+            controls
+                .as_ref()
+                .and_then(|c| f(c).ok())
+                .unwrap_or(false)
+        };
+        Ok(MediaInfo {
+            available: true,
+            title: props.Title().ok().and_then(non_empty),
+            artist: props.Artist().ok().and_then(non_empty),
+            album: props.AlbumTitle().ok().and_then(non_empty),
+            source_app: session.SourceAppUserModelId().ok().and_then(non_empty),
+            playing: status == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing,
+            can_play: can(|c| c.IsPlayEnabled()),
+            can_pause: can(|c| c.IsPauseEnabled()),
+            can_next: can(|c| c.IsNextEnabled()),
+            can_prev: can(|c| c.IsPreviousEnabled()),
+        })
+    }
+
+    pub async fn control(action: MediaAction) -> Result<(), String> {
+        let Some(session) = current_session().await? else {
+            return Err("没有正在播放的媒体会话".into());
+        };
+        let playing = session
+            .GetPlaybackInfo()
+            .and_then(|p| p.PlaybackStatus())
+            .map(|s| s == GlobalSystemMediaTransportControlsSessionPlaybackStatus::Playing)
+            .unwrap_or(false);
+        let (ok, what) = match action {
+            MediaAction::Toggle => {
+                if playing {
+                    (wait_op(session.TryPauseAsync().map_err(|e| format!("暂停失败：{e}"))?).await?, "暂停")
+                } else {
+                    (wait_op(session.TryPlayAsync().map_err(|e| format!("播放失败：{e}"))?).await?, "播放")
+                }
+            }
+            MediaAction::Play => (
+                wait_op(session.TryPlayAsync().map_err(|e| format!("播放失败：{e}"))?).await?,
+                "播放",
+            ),
+            MediaAction::Pause => (
+                wait_op(session.TryPauseAsync().map_err(|e| format!("暂停失败：{e}"))?).await?,
+                "暂停",
+            ),
+            MediaAction::Next => (
+                wait_op(session.TrySkipNextAsync().map_err(|e| format!("下一首失败：{e}"))?).await?,
+                "下一首",
+            ),
+            MediaAction::Previous => (
+                wait_op(
+                    session
+                        .TrySkipPreviousAsync()
+                        .map_err(|e| format!("上一首失败：{e}"))?,
+                )
+                .await?,
+                "上一首",
+            ),
+        };
+        if ok {
+            Ok(())
+        } else {
+            Err(format!("播放器拒绝了「{what}」操作（可能不支持该控制）"))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn media_actions_accept_only_known_names() {
+        assert_eq!(MediaAction::parse("toggle"), Ok(MediaAction::Toggle));
+        assert_eq!(MediaAction::parse("play"), Ok(MediaAction::Play));
+        assert_eq!(MediaAction::parse("pause"), Ok(MediaAction::Pause));
+        assert_eq!(MediaAction::parse("next"), Ok(MediaAction::Next));
+        assert_eq!(MediaAction::parse("prev"), Ok(MediaAction::Previous));
+        assert_eq!(MediaAction::parse("previous"), Ok(MediaAction::Previous));
+        assert!(MediaAction::parse("rm -rf /").is_err());
+        assert!(MediaAction::parse("").is_err());
+    }
+}

@@ -1,0 +1,14 @@
+[package]
+name = "probe"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish = false
+
+[dependencies]
+edifier-core = { path = "../core" }
+winble = { path = "../winble" }
+btleplug = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+futures = "0.3"
+uuid = "1"

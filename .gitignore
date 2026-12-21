@@ -1,0 +1,28 @@
+# 构建产物与本地临时文件
+target/
+app/dist/
+app/node_modules/
+build/
+.transforms/
+data/*.tmp
+
+# 运行期日志（调试时用重定向产生，不入库）
+*.log
+
+# 本地环境与签名材料
+.env
+.env.*
+*.keystore
+*.jks
+*.p12
+*.pfx
+app/src-tauri/plugins/android-ble/android/.tauri/
+app/src-tauri/gen/android/.kotlin/
+app/src-tauri/gen/android/buildSrc/.gradle/
+app/src-tauri/gen/android/buildSrc/.kotlin/
+app/src-tauri/gen/android/buildSrc/build/
+
+# 编辑器
+.vscode/
+.idea/
+*.user

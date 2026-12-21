@@ -1,0 +1,59 @@
+[package]
+name = "edifier-connect-next"
+version = "0.1.0"
+description = "EDIFIER 耳机控制（Windows 桌面 / Android）"
+edition = "2021"
+rust-version = "1.77"
+# 本包同时产出 lib（供 Android 侧 cdylib/staticlib 用）和 bin（桌面可执行文件）。
+# Tauri 打包时要能唯一确定桌面二进制，否则报 "failed to find main binary"。
+default-run = "edifier-connect-next"
+
+[lib]
+name = "edifier_connect_next_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+edifier-core = { path = "../../core" }
+# tray-icon：托盘图标与菜单（切降噪/音效档位、开关迷你模式、退出）。
+# 这是本机实测必需的 feature——不加它 `TrayIconBuilder` 根本不存在。
+tauri = { version = "2", features = ["tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+futures = "0.3"
+
+# 全局快捷键只有桌面端有意义；移动端连这个插件都不编译（lib.rs 用 cfg(desktop) 包住）。
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+tauri-plugin-global-shortcut = "2"
+
+[target."cfg(windows)".dependencies]
+# Windows 专属传输层：WinRT GATT（主）+ 经典 SPP（备），真机依据见 src/ble.rs 模块注释。
+# Android 走 Kotlin GATT 桥（src/ble_android.rs），不链接这个 crate。
+winble = { path = "../../winble" }
+winreg = "0.56.0"
+# 系统媒体信息与控制（SMTC）。版本必须与 winble 一致（0.62），避免链接两份 windows crate。
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Media",
+    "Media_Control",
+    "Win32_System_Com",
+] }
+# windows 0.62 起 IAsyncOperation 由 windows-future 提供（同 winble）。
+windows-future = "0.3"
+
+[target.'cfg(target_os = "android")'.dependencies]
+# Android 专属：把 Kotlin 的 BluetoothGatt 包成插件命令（见 src/ble_android.rs）。
+tauri-plugin-blebridge = { path = "plugins/android-ble" }
+
+# 生产构建必须带上 `custom-protocol`，否则 Tauri 会**继续用 devUrl**
+# （本机实测：纯 `cargo build --release` 出来的 exe 启动后加载 http://localhost:1421/，
+#  一旦 dev server 不在就白屏）。`tauri build` 会自动加这个 feature，
+# 手工 `cargo build --release` 时必须显式 `--features custom-protocol`。
+# 2026-10-24 实测：加之前 CDP 里看到的是 `http://localhost:1421/`，加之后是 `tauri://localhost`。
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]

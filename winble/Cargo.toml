@@ -1,0 +1,35 @@
+[package]
+name = "winble"
+version = "0.1.0"
+edition = "2021"
+description = "Windows 上的 BLE 直连传输层：用 WinRT 按已配对地址连 GATT，不依赖广播"
+
+# 为什么不用 btleplug：WinRT 后端只认「扫描到的」外设，add_peripheral 直接 NotSupported。
+# 而我们的真实场景是耳机已被经典蓝牙（A2DP）占用、不再广播，此时仍可凭地址直连 GATT。
+# 这条路已在真机验证（2026-10-22，W820NB 双金标 CC14BC1E960E）。
+[dependencies]
+tokio = { version = "1", features = ["rt", "rt-multi-thread", "sync", "time", "macros"] }
+futures = "0.3"
+uuid = "1"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Storage_Streams",
+    "Devices_Bluetooth",
+    "Devices_Bluetooth_GenericAttributeProfile",
+    "Devices_Bluetooth_Rfcomm",
+    "Networking_Sockets",
+    "Devices_Enumeration",
+    "Devices_Bluetooth_Advertisement",
+  "Win32_Devices_Bluetooth",
+    "Security_Cryptography",
+    "Win32_System_Com",
+    "Win32_Foundation",
+] }
+# windows 0.62 起 IAsyncOperation/AsyncStatus 搬到了 windows-future（不再从 Foundation 再导出）。
+windows-future = "0.3"
+
+[target.'cfg(not(windows))'.dependencies]
+

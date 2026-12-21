@@ -1,0 +1,14 @@
+const list = await (await fetch("http://127.0.0.1:9333/json/list")).json();
+const t = list.find((x) => x.url === "http://localhost:1421/");
+const ws = new WebSocket(t.webSocketDebuggerUrl);
+let id = 0; const pending = new Map();
+ws.addEventListener("message", (e) => { const m = JSON.parse(e.data); if (m.id && pending.has(m.id)) { pending.get(m.id)(m); pending.delete(m.id); } });
+await new Promise((r) => ws.addEventListener("open", r));
+const send = (m2, p) => new Promise((res) => { const mid = ++id; pending.set(mid, res); ws.send(JSON.stringify({ id: mid, method: m2, params: p })); });
+const ev = async (expr) => (await send("Runtime.evaluate", { expression: expr, returnByValue: true, awaitPromise: true, userGesture: true })).result?.result?.value;
+const invoke = (c, a) => `window.__TAURI_INTERNALS__.invoke(${JSON.stringify(c)}, ${JSON.stringify(a)})`;
+console.log("clickForget:", await ev(`(() => { const sec = document.getElementById("btn-support-models").closest("section"); const btn = Array.from(sec.querySelectorAll("button")).find(b => b.innerText.trim() === "忘记"); if (!btn) return "no forget button"; btn.dispatchEvent(new MouseEvent("click", { bubbles: true })); return "clicked"; })()`));
+await new Promise((r) => setTimeout(r, 1200));
+console.log("after:", await ev(`document.getElementById("btn-support-models").closest("section").innerText.slice(0,120)`));
+console.log("backend:", await ev(`${invoke("list_known_devices", {})}.then(v => JSON.stringify(v))`));
+ws.close();

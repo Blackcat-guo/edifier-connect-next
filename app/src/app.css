@@ -1,0 +1,635 @@
+@import "tailwindcss";
+
+/* Apple 风格设计令牌：所有组件颜色只从这里取，换主题时不会漏项。 */
+:root {
+  --font-ui: -apple-system, "SF Pro Text", "Segoe UI Variable Text", "Segoe UI",
+    "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+
+  --bg-0: #050507;
+  --bg-1: #101014;
+  --bg-card: rgba(28, 28, 32, 0.72);
+  --line: rgba(255, 255, 255, 0.09);
+  --line-strong: rgba(255, 255, 255, 0.16);
+
+  --text: #f5f5f7;
+  --text-dim: #98989f;
+  --text-tertiary: #6e6e76;
+
+  --accent: #0a84ff;
+  --accent-hover: #2b95ff;
+  --accent-2: #5e5ce6;
+  --sakura: #ff375f;
+  --ok: #30d158;
+  --warn: #ffd60a;
+  --err: #ff453a;
+  --on-accent: #ffffff;
+
+  --fill: rgba(118, 118, 128, 0.24);
+  --fill-strong: rgba(118, 118, 128, 0.36);
+  --fill-hover: rgba(118, 118, 128, 0.44);
+  --bg-input: rgba(118, 118, 128, 0.24);
+  --bg-input-focus: rgba(118, 118, 128, 0.32);
+  --btn-bg: #2c2c2e;
+  --btn-bg-hover: #3a3a3c;
+  --btn-border: rgba(255, 255, 255, 0.08);
+
+  --switch-off: rgba(120, 120, 128, 0.32);
+  --switch-on: #30d158;
+  --focus-ring: rgba(10, 132, 255, 0.35);
+  --ring-track: rgba(255, 255, 255, 0.1);
+  --ring-core: #1c1c20;
+  --range-track: rgba(255, 255, 255, 0.14);
+  --slider-thumb: #ffffff;
+
+  --scroll-thumb: rgba(255, 255, 255, 0.22);
+  --scroll-thumb-hover: rgba(255, 255, 255, 0.36);
+  --scroll-thumb-active: rgba(255, 255, 255, 0.5);
+
+  --header-bg: rgba(10, 10, 14, 0.72);
+  --ambient-1: rgba(10, 132, 255, 0.14);
+  --ambient-2: rgba(94, 92, 230, 0.1);
+  --floating-bg: rgba(28, 28, 32, 0.86);
+  --floating-border: rgba(255, 255, 255, 0.12);
+
+  --shadow-card: 0 1px 1px rgba(0, 0, 0, 0.35), 0 18px 40px rgba(0, 0, 0, 0.28);
+  --shadow-btn: 0 1px 2px rgba(0, 0, 0, 0.3);
+  --shadow-primary: 0 3px 10px rgba(10, 132, 255, 0.38),
+    inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  --shadow-knob: 0 1px 3px rgba(0, 0, 0, 0.35), 0 0 1px rgba(0, 0, 0, 0.12);
+  --shadow-thumb: 0 1px 4px rgba(0, 0, 0, 0.3), 0 0 0 0.5px rgba(0, 0, 0, 0.1);
+  --shadow-thumb-hover: 0 2px 8px rgba(0, 0, 0, 0.38), 0 0 0 0.5px rgba(0, 0, 0, 0.1);
+  --shadow-floating: 0 22px 48px rgba(0, 0, 0, 0.45),
+    inset 0 1px 0 rgba(255, 255, 255, 0.08);
+  --accent-glow: rgba(10, 132, 255, 0.38);
+
+  --err-fill: rgba(255, 69, 58, 0.12);
+  --err-line: rgba(255, 69, 58, 0.36);
+  --err-hover: #ff453a;
+}
+
+:root[data-theme="light"] {
+  --bg-0: #f2f2f7;
+  --bg-1: #ffffff;
+  --bg-card: rgba(255, 255, 255, 0.78);
+  --line: rgba(60, 60, 67, 0.12);
+  --line-strong: rgba(60, 60, 67, 0.22);
+
+  --text: #1c1c1e;
+  --text-dim: #6e6e73;
+  --text-tertiary: #8e8e93;
+
+  --accent: #007aff;
+  --accent-hover: #006ee6;
+  --accent-2: #5856d6;
+  --sakura: #ff2d55;
+  --ok: #248a3d;
+  --warn: #b25000;
+  --err: #d70015;
+  --on-accent: #ffffff;
+
+  --fill: rgba(118, 118, 128, 0.12);
+  --fill-strong: rgba(118, 118, 128, 0.2);
+  --fill-hover: rgba(118, 118, 128, 0.28);
+  --bg-input: rgba(118, 118, 128, 0.12);
+  --bg-input-focus: rgba(118, 118, 128, 0.16);
+  --btn-bg: #ffffff;
+  --btn-bg-hover: #f5f5f7;
+  --btn-border: rgba(60, 60, 67, 0.14);
+
+  --switch-off: rgba(120, 120, 128, 0.2);
+  --switch-on: #34c759;
+  --focus-ring: rgba(0, 122, 255, 0.28);
+  --ring-track: rgba(60, 60, 67, 0.1);
+  --ring-core: #ffffff;
+  --range-track: rgba(60, 60, 67, 0.14);
+  --slider-thumb: #ffffff;
+
+  --scroll-thumb: rgba(60, 60, 67, 0.26);
+  --scroll-thumb-hover: rgba(60, 60, 67, 0.4);
+  --scroll-thumb-active: rgba(60, 60, 67, 0.54);
+
+  --header-bg: rgba(255, 255, 255, 0.72);
+  --ambient-1: rgba(0, 122, 255, 0.09);
+  --ambient-2: rgba(88, 86, 214, 0.06);
+  --floating-bg: rgba(255, 255, 255, 0.88);
+  --floating-border: rgba(60, 60, 67, 0.14);
+
+  --shadow-card: 0 1px 1px rgba(0, 0, 0, 0.04), 0 14px 34px rgba(31, 41, 55, 0.08);
+  --shadow-btn: 0 1px 2px rgba(0, 0, 0, 0.06);
+  --shadow-primary: 0 3px 10px rgba(0, 122, 255, 0.28),
+    inset 0 1px 0 rgba(255, 255, 255, 0.25);
+  --shadow-knob: 0 1px 3px rgba(0, 0, 0, 0.2), 0 0 0 0.5px rgba(0, 0, 0, 0.08);
+  --shadow-thumb: 0 1px 3px rgba(0, 0, 0, 0.22), 0 0 0 0.5px rgba(0, 0, 0, 0.08);
+  --shadow-thumb-hover: 0 2px 7px rgba(0, 0, 0, 0.28), 0 0 0 0.5px rgba(0, 0, 0, 0.08);
+  --shadow-floating: 0 20px 44px rgba(0, 0, 0, 0.2),
+    inset 0 1px 0 rgba(255, 255, 255, 0.6);
+  --accent-glow: rgba(0, 122, 255, 0.3);
+
+  --err-fill: rgba(255, 59, 48, 0.08);
+  --err-line: rgba(215, 0, 21, 0.26);
+  --err-hover: #d70015;
+}
+
+html,
+body,
+#app {
+  height: 100%;
+  margin: 0;
+}
+
+#app {
+  height: 100dvh;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom)
+    env(safe-area-inset-left);
+  box-sizing: border-box;
+}
+
+body {
+  font-family: var(--font-ui);
+  color: var(--text);
+  background:
+    radial-gradient(1200px 800px at 8% -12%, var(--ambient-1), transparent 60%),
+    radial-gradient(1000px 720px at 100% 0%, var(--ambient-2), transparent 62%),
+    linear-gradient(180deg, var(--bg-1) 0%, var(--bg-0) 82%);
+  overflow: hidden;
+  user-select: none;
+  -webkit-font-smoothing: antialiased;
+  -moz-osx-font-smoothing: grayscale;
+  text-rendering: optimizeLegibility;
+}
+
+/* 悬浮窗自身是透明窗口，页面底色必须让出来，圆角才不会被方形底填满。 */
+:root[data-window="floating"],
+:root[data-window="floating"] body {
+  background: transparent;
+}
+
+::selection {
+  background: var(--focus-ring);
+}
+
+/* 组件样式放在 components 层：Tailwind 工具类（text-[11px]、px-3 等）可以按标记覆盖。 */
+@layer components {
+  .card {
+    background: var(--bg-card);
+    border: 1px solid var(--line);
+    border-radius: 22px;
+    box-shadow: var(--shadow-card);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    backdrop-filter: blur(24px) saturate(180%);
+  }
+
+  .glow-title {
+    color: var(--text);
+    letter-spacing: -0.02em;
+    background: none;
+    -webkit-text-fill-color: currentColor;
+  }
+
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 4px;
+    border: 1px solid transparent;
+    border-radius: 999px;
+    padding: 6px 14px;
+    font-family: inherit;
+    font-size: 13px;
+    line-height: 1.35;
+    font-weight: 500;
+    color: var(--text);
+    background: var(--fill);
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      background-color 0.18s ease,
+      color 0.18s ease,
+      box-shadow 0.18s ease,
+      transform 0.12s ease;
+  }
+
+  .pill:hover:not(:disabled):not(.active) {
+    background: var(--fill-strong);
+  }
+
+  .pill:active:not(:disabled) {
+    transform: scale(0.96);
+  }
+
+  .pill.active {
+    background: var(--accent);
+    color: var(--on-accent);
+    font-weight: 600;
+    box-shadow: 0 2px 8px var(--accent-glow),
+      inset 0 1px 0 rgba(255, 255, 255, 0.18);
+  }
+
+  .pill.active:hover:not(:disabled) {
+    background: var(--accent-hover);
+  }
+
+  .pill:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+
+  .btn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    border: 1px solid var(--btn-border);
+    border-radius: 12px;
+    padding: 8px 16px;
+    font-family: inherit;
+    font-size: 13px;
+    line-height: 1.35;
+    font-weight: 500;
+    color: var(--text);
+    background: var(--btn-bg);
+    box-shadow: var(--shadow-btn);
+    white-space: nowrap;
+    cursor: pointer;
+    transition:
+      background-color 0.18s ease,
+      border-color 0.18s ease,
+      color 0.18s ease,
+      box-shadow 0.18s ease,
+      transform 0.12s ease;
+  }
+
+  .btn:hover:not(:disabled) {
+    background: var(--btn-bg-hover);
+    border-color: var(--line-strong);
+  }
+
+  .btn:active:not(:disabled) {
+    transform: scale(0.97);
+  }
+
+  .btn:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+
+  .btn-primary {
+    background: var(--accent);
+    border-color: transparent;
+    color: var(--on-accent);
+    font-weight: 600;
+    box-shadow: var(--shadow-primary);
+  }
+
+  .btn-primary:hover:not(:disabled) {
+    background: var(--accent-hover);
+    border-color: transparent;
+  }
+
+  .btn.active {
+    background: var(--accent);
+    border-color: transparent;
+    color: var(--on-accent);
+    font-weight: 600;
+    box-shadow: var(--shadow-primary);
+  }
+
+  .btn.active:hover:not(:disabled) {
+    background: var(--accent-hover);
+    border-color: transparent;
+  }
+
+  .btn-danger {
+    background: var(--err-fill);
+    border-color: var(--err-line);
+    color: var(--err);
+    box-shadow: none;
+  }
+
+  .btn-danger:hover:not(:disabled) {
+    background: var(--err-hover);
+    border-color: transparent;
+    color: var(--on-accent);
+  }
+
+  .drag-bar {
+    -webkit-app-region: drag;
+  }
+
+  .no-drag,
+  .drag-bar :is(button, input, .btn, .pill, .winbtn) {
+    -webkit-app-region: no-drag;
+  }
+
+  header.drag-bar {
+    background: var(--header-bg);
+    border-color: var(--line);
+    -webkit-backdrop-filter: blur(24px) saturate(180%);
+    backdrop-filter: blur(24px) saturate(180%);
+  }
+
+  .winbtn {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 26px;
+    height: 26px;
+    padding: 0;
+    border: none;
+    border-radius: 999px;
+    background: transparent;
+    color: var(--text-dim);
+    font-family: inherit;
+    font-size: 12px;
+    line-height: 1;
+    cursor: pointer;
+    transition:
+      background-color 0.16s ease,
+      color 0.16s ease,
+      transform 0.12s ease;
+  }
+
+  .winbtn:hover {
+    background: var(--fill-strong);
+    color: var(--text);
+  }
+
+  .winbtn:active {
+    transform: scale(0.92);
+  }
+
+  .winbtn-close:hover {
+    background: var(--err);
+    color: var(--on-accent);
+  }
+
+  .num {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .hidden-noise {
+    color: var(--text-dim);
+    font-size: 11px;
+    line-height: 1.6;
+    opacity: 0.9;
+  }
+
+  .field {
+    width: 100%;
+    padding: 8px 12px;
+    border: 1px solid transparent;
+    border-radius: 10px;
+    background: var(--bg-input);
+    color: var(--text);
+    font-family: inherit;
+    font-size: 13px;
+    line-height: 1.4;
+    outline: none;
+    transition:
+      background-color 0.18s ease,
+      border-color 0.18s ease,
+      box-shadow 0.18s ease;
+  }
+
+  .field::placeholder {
+    color: var(--text-tertiary);
+  }
+
+  .field:focus {
+    background: var(--bg-input-focus);
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px var(--focus-ring);
+  }
+
+  .field:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+
+  button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
+  }
+
+  input[type="checkbox"] {
+    appearance: none;
+    -webkit-appearance: none;
+    position: relative;
+    display: inline-block;
+    flex: none;
+    width: 42px;
+    height: 25px;
+    margin: 0;
+    border: none;
+    border-radius: 999px;
+    background: var(--switch-off);
+    vertical-align: middle;
+    cursor: pointer;
+    transition:
+      background-color 0.25s cubic-bezier(0.4, 0, 0.2, 1),
+      opacity 0.2s ease;
+  }
+
+  input[type="checkbox"]::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 21px;
+    height: 21px;
+    border-radius: 50%;
+    background: var(--slider-thumb);
+    box-shadow: var(--shadow-knob);
+    transition: transform 0.25s cubic-bezier(0.34, 1.3, 0.64, 1);
+  }
+
+  input[type="checkbox"]:checked {
+    background: var(--switch-on);
+  }
+
+  input[type="checkbox"]:checked::after {
+    transform: translateX(17px);
+  }
+
+  input[type="checkbox"]:disabled {
+    opacity: 0.4;
+    cursor: not-allowed;
+  }
+
+  input[type="checkbox"]:focus-visible {
+    outline: none;
+    box-shadow: 0 0 0 3px var(--focus-ring);
+  }
+
+  input[type="range"] {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 100%;
+    height: 24px;
+    margin: 0;
+    background: transparent;
+    cursor: pointer;
+    --range-progress: 0%;
+  }
+
+  input[type="range"]::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 999px;
+    background: linear-gradient(
+      to right,
+      var(--accent) 0 var(--range-progress),
+      var(--range-track) var(--range-progress) 100%
+    );
+  }
+
+  input[type="range"]::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    width: 20px;
+    height: 20px;
+    margin-top: -8px;
+    border: none;
+    border-radius: 50%;
+    background: var(--slider-thumb);
+    box-shadow: var(--shadow-thumb);
+    transition:
+      transform 0.15s ease,
+      box-shadow 0.15s ease;
+  }
+
+  input[type="range"]:hover::-webkit-slider-thumb {
+    transform: scale(1.06);
+    box-shadow: var(--shadow-thumb-hover);
+  }
+
+  input[type="range"]:active::-webkit-slider-thumb {
+    transform: scale(1.12);
+  }
+
+  input[type="range"]:focus-visible {
+    outline: none;
+  }
+
+  input[type="range"]:focus-visible::-webkit-slider-thumb {
+    box-shadow: 0 0 0 4px var(--focus-ring), var(--shadow-thumb);
+  }
+
+  input[type="range"]:disabled {
+    opacity: 0.42;
+    cursor: not-allowed;
+  }
+
+  input[type="number"]::-webkit-inner-spin-button,
+  input[type="number"]::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+
+  input[type="number"] {
+    -moz-appearance: textfield;
+    appearance: textfield;
+  }
+
+  .floating-root {
+    height: 100%;
+    overflow: hidden;
+    background: var(--floating-bg);
+    border: 1px solid var(--floating-border);
+    border-radius: 20px;
+    box-shadow: var(--shadow-floating);
+    -webkit-backdrop-filter: blur(30px) saturate(180%);
+    backdrop-filter: blur(30px) saturate(180%);
+  }
+
+  .toolbar-title {
+    color: var(--text);
+    font-size: 17px;
+    font-weight: 600;
+    line-height: 1.2;
+    letter-spacing: -0.02em;
+  }
+
+  .section-title {
+    color: var(--text);
+  }
+
+  .hero-card {
+    background:
+      radial-gradient(120% 160% at 0% 0%, var(--ambient-1), transparent 58%),
+      var(--bg-card);
+  }
+
+  .meta-chip {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: var(--fill);
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+  }
+
+  .info-tile {
+    min-width: 0;
+    padding: 10px 12px;
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    background: var(--fill);
+  }
+
+  .settings-row {
+    min-height: 34px;
+  }
+
+  .drag-bar .btn {
+    padding: 6px 10px;
+    border-color: transparent;
+    border-radius: 10px;
+    background: transparent;
+    color: var(--text-dim);
+    box-shadow: none;
+  }
+
+  .drag-bar .btn:hover:not(:disabled) {
+    border-color: transparent;
+    background: var(--fill);
+    color: var(--text);
+  }
+}
+
+/*
+ * 滚动条必须留在 @layer 之外，并保持纯 WebKit 写法：
+ * Chromium 121+ 一旦看到标准 scrollbar-color / scrollbar-width，
+ * 会整体忽略 ::-webkit-scrollbar 系列（圆角与内缩一起丢）。
+ */
+::-webkit-scrollbar {
+  width: 12px;
+  height: 12px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--scroll-thumb);
+  border: 3px solid transparent;
+  background-clip: padding-box;
+  border-radius: 999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--scroll-thumb-hover);
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-thumb:active {
+  background: var(--scroll-thumb-active);
+  border: 3px solid transparent;
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}

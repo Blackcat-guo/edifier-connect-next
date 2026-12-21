@@ -1,0 +1,445 @@
+# AGENTS.md — EDIFIER Connect Next
+
+> 面向**任何接手的开发者或自动化代理**。本文件只写已在仓库/本机核实过的事实；标「未验证」的不要当结论。
+> 上游唯一依据：官方 App **EDIFIER Connect 8.5.3** 的 APK（sha256 `346270d7…5229`，295 MB）的静态逆向产物 + 本机真机实测。
+> **本项目不参考任何其它既有实现**；协议结论一律回溯到 APK 反编译源码的文件名+方法名+行号，或本机实测日志。
+
+## 0. 目标
+
+用户 17 条需求（原文见 `../_re/reqs.txt`，状态表见 §6）。一句话：用 Rust 后端重写一套 **Windows + Android** 耳机控制客户端，优先适配 **W820NB 双金标版**，功能对齐「切模式 / 配对 / 设置 + 悬浮窗 / 迷你模式 / 全局快捷键 / 开机预设 / 定时关机 / 实时电量 / 采样率 / Windows 侧 LDAC 适配」。
+
+## 1. 目录与真源
+
+```
+edifier-connect-next/
+├── Cargo.toml              # workspace: core / probe / winble / app/src-tauri
+├── .cargo/config.toml      # crates.io → rsproxy 镜像（本机直连被拦）
+├── docs/                   # ★ 协议真源（逆向产物，本仓库自带）
+│   ├── PROTOCOL_SOURCE_8.5.3.md      # 帧格式、CRC、加密、广播解析、appCode、opcode 全表与出处
+│   ├── PROTOCOL_PAYLOADS_8.5.3.md    # 41 条命令的载荷/回包布局，每条带「文件名+方法名+行号」
+│   └── CAPABILITY_MATRIX_8.5.3.md    # 产品库 72 字段、345 型号矩阵、0xD8 113 位能力位全表
+├── core/                   # ★ 协议核心：零 GUI、零硬件，可独立测试
+│   ├── src/frame.rs        # 帧编解码 + CRC（TX 0xAA / RX 0xBB,0xCC）+ 分片重组
+│   ├── src/opcodes.rs      # 205 个操作码（由 APK CommandIndex.java 生成）
+│   ├── src/commands.rs     # 命令载荷构造 + 回包解析（唯一真源）
+│   ├── src/product.rs      # 产品库查询（345 型号 → GATT 三元组 / TWS / 能力）
+│   ├── src/session.rs      # 会话：请求-应答配对、快照、能力位缓存
+│   └── src/link.rs         # Link trait（传输抽象，便于 Mock 测试）
+├── data/products.8.5.3.json   # 从 APK 解密的产品库（1.06 MB，345 条）
+├── winble/                 # ★ Windows 传输层：WinRT RFCOMM（自定义 SPP）+ 设备枚举
+│   └── src/{lib.rs,rfcomm.rs}
+├── probe/                  # 只读真机探针（BLE 路径，历史保留）+ 一次一条命令的小工具
+└── app/                    # Tauri 2 + Svelte 5 桌面端
+    ├── src-tauri/src/{ble.rs,commands.rs,lib.rs,preset.rs,settings.rs,audio.rs,countdown.rs}
+    └── src/{App.svelte,components/{MainView,FloatingView}.svelte,lib/{api.ts,types.ts}}
+```
+
+## 2. 构建与验证（本机实测基线，2026-10-22）
+
+```powershell
+cd D:\Users\Documents\Object\edifierConnect\edifier-connect-next
+cargo test -p edifier-core              # 95 passed（2026-10-27 实测）
+cargo test -p edifier-connect-next      # 51 passed, 1 ignored（ignore 的是真机取数）
+cd app; pnpm run check                  # svelte-check: 0 errors, 0 warnings（--fail-on-warnings）
+cd app; pnpm run build                  # vite 产物
+cargo build -p edifier-connect-next     # target\debug\edifier-connect-next.exe
+```
+
+Android 侧（需要三个环境变量，缺一不可）：
+
+```powershell
+cd D:\Users\Documents\Object\edifierConnect\edifier-connect-next\app
+$env:JAVA_HOME='D:\Tools\jdk17'; $env:ANDROID_HOME='D:\Tools\android-sdk'
+pnpm tauri android build --apk --debug --target aarch64
+# 产物：src-tauri\gen\android\app\build\outputs\apk\universal\debug\app-universal-debug.apk
+```
+
+### 2.1 Android 16（API 36）适配 —— 已实测
+
+用户要求（2026-10-23）：「要求支持安卓16」。三处硬要求都做了，**都有实测证据**：
+
+| 要求 | 做法 | 验证方式与结果 |
+|---|---|---|
+| **16 KB 页大小** | `app/src-tauri/build.rs` 对 `CARGO_CFG_TARGET_OS=android` 加 `cargo:rustc-link-arg=-Wl,-z,max-page-size=16384` | `llvm-readelf -lW` 读产物 `.so`：四个 LOAD 段的 Align 由 `0x1000`（4 KB）变为 **`0x4000`**（16 KB）；`zipalign -c -P 16 -v 4` → `Verification successful` |
+| **targetSdk / compileSdk** | `gen/android/app/build.gradle.kts` 改 `compileSdk = 36` / `targetSdk = 36`（原为 37 预览版） | `aapt2 dump badging` → `compileSdkVersion='36' compileSdkVersionCodename='16'`、`targetSdkVersion:'36'` |
+| **edge-to-edge 安全区** | `MainActivity` 已 `enableEdgeToEdge()`（Android 15+ 强制），所以 `app/src/app.css` 的 `#app` 加 `env(safe-area-inset-*)` 内边距 + `height: 100dvh`；`MainView`/`FloatingView` 的 `h-screen` 改 `h-full`（`h-screen`=100vh 会盖掉 safe-area 计算） | 编译通过 + `svelte-check` 0/0；真机未验（见 §8 第 7 条） |
+
+补充事实（本机实测，别再查）：
+- 本机 SDK 有 `platforms/android-35`、**`android-36`（= "Android SDK Platform 16"，ApiLevel 36）**、
+  `android-37.0`（= "Android SDK Platform 17" 预览，ApiLevel 37.0）、build-tools `35.0.0` / `36.0.0`、
+  NDK 只有 `27.0.12077973`。
+- NDK r27 的链接器**默认仍是 4 KB 对齐**，不显式加 `-z max-page-size=16384` 就过不了 16 KB 检查。
+- `POST_NOTIFICATIONS`（Android 13+）是运行时权限：原先只在 manifest 声明、没申请，
+  结果是通知服务能起但通知不显示。已在 `BleBridge.notification` 里加
+  `ensureNotificationPermission()`，缺权限时弹系统框并 reject（如实告诉用户「允许后再点一次」）。
+- ⚠️ `gen/android/` 下的 gradle 文件是 tauri 生成物但**可改**：`tauri android init` 只在缺失时重生成，
+  改过的 `compileSdk` 不会被覆盖（实测改了之后再 build 仍生效）。
+
+
+- ⚠️ Android 目标上 `run_mobile_plugin` **必须显式给返回类型**（`::<()>`），否则触发
+  `dependency_on_unit_never_type_fallback` 硬错误（`rust_2024_compatibility` 默认 deny）。
+- ⚠️ 插件的 Android 侧类**不进 `mergeProjectDex`**，在 `classes5.dex`（`mergeLibDex`）里；
+  核对产物要找对 dex，别在 project dex 里找然后误判「没编进去」。
+- ⚠️ 查 APK 里的字符串用 .NET 的 `System.IO.Compression.ZipFile` 逐 entry 读（本机没有 python，
+  `node` 的 zip 解析也会在 inflate 处炸）。
+
+- **npm 在本机是坏的**（npm 11 + node 26 抛 `Class extends value undefined`），一律用 **pnpm 10**。
+- debug 产物加载 `devUrl`（`http://localhost:1421`），调试前先 `pnpm --dir app dev`（端口 1421，strictPort）。
+- 让运行中的窗口可被 REA/CDP 观察：启动前设 `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9333`，再 `Invoke-RestMethod http://127.0.0.1:9333/json/list` 取 target。
+- 本模型**不能读图**：UI 验证走 CDP 取 `document.body.innerText` / DOM 断言，不用截图。
+- 重新构建前先 `Stop-Process edifier-connect-next`，否则 `cargo build` 报 `拒绝访问 (os error 5)`（exe 被占用）。
+
+## 3. 传输层：BLE 优先，经典 SPP 只是备用
+
+**2026-10-23 更正**：早前「耳机被经典蓝牙占用后不广播 BLE，所以只能走 SPP」的结论**只对了一半**——它描述的是「耳机当前不可达」时的观察，不是物理限制。19:04 的实测证明了相反的事实：
+
+| 观察 | 证据 |
+|---|---|
+| 插着 USB 线、经典链路 `fConnected=false`、RFCOMM 报 `0x8007277C`、COM5 超时——同一时刻 **BLE GATT 通** | `winble --bin blelink` 扫到 `CC:14:B0:1E:96:0E "EDIFIER BLE"`，写 `0xD8` 收到完整 22 字节回包 |
+| 所以「有线时不能控制」是错的；EDC-Lite 当年也是走 BLE | 用户原话：「edc-lite项目可以实现，就是因为连接有线但是又用蓝牙连接了设备。」 |
+
+现行为：`ble.rs::Engine::connect` **先 BLE（广播扫描 → GATT 建链 → 发 `0xC8` 让设备自报 MAC 核对身份）**，失败才退回经典 SPP。
+
+| 关键常量 | 值 | 依据 |
+|---|---|---|
+| 自定义 SPP 服务 UUID | `00002ffe-0000-1000-8000-00805f9b34fb`（`winble --bin link` 枚举到的 `edf00000-edfe-dfed-fedf-edfedfedfedf` 是服务记录 id，不是 UUID） | 真机枚举 |
+| GATT 服务/特征 UUID 规律 | `…-1a48-11e9-ab14-d663bd873d93`；服务 `48097901`、notify `48090001`、write `48090002` | 产品库 + 真机回包 |
+| **广播地址 ≠ 经典 MAC** | 经典 `CC:14:BC:1E:96:0E`，广播 `CC:14:B0:1E:96:0E` | `blelink` 实测；所以身份靠 `0xC8` 自报，不靠地址 |
+| 会话语义 | 经典 SPP：一个 RFCOMM 会话只回应第一条命令；BLE：可连续发 | 真机实测 |
+| 回包窗口 | 普通 2500 ms；`0x49`(LDAC 写) 4500 ms | 真机实测 `0x49` 回包约 2–4 s |
+
+帧：请求按 V1 线帧 `AA | len | opcode | payload | crc_hi | crc_lo`（CRC 种子 `0x2019`，含帧头与长度累加）；回包是 `BB` 头，必须**按 BB 头重算 CRC** 再交给 `FrameAssembler`（直接把 AA 改 BB 会全帧被丢）。
+
+## 4. 已验证的真机事实（W820NB 双金标 `CC14BC1E960E`，2026-10-22）
+| 事实 | 证据 |
+|---|---|
+| `0xD8` 回包 21 字节：`nc_group=13`、`eq_group=1`、`timer_shutdown=true`、`ldac=true`、`lhdc=false`、`in_ear=false` | `smoke` 输出 `[CAPS]` + UI「协议 v1 · ANC 组号 13」 |
+| 电量走 `0xD0`，回 `payload[0]` | 真机回包值 76/75/78 % 随使用变化 |
+| ANC 档位优先用 `0xC1` 的**设置回包**反推 | `C1:02` → `BB 03 C1 02 06 …`（档 2、增益 6） |
+| **`0xCC` 在 BLE 通道下确实有回包**（旧结论「无回包」是 SPP 时代的观测，已作废） | `winble --bin blewrite -- C1:02 CC: C1:01` → `CC` 回 `BB 03 CC 02 06 21 AB` |
+| `0x7F`（denoise_mode_query）/`0x83`（denoise_mode_set）本机**无回包** | `winble --bin one 7F` / `83` 静默；同一会话下 `C1:01` 立刻有回包 |
+| LDAC：`0x49` 写生效，回包慢；`0x48`/`0x91` 本机**无回包** | 写 0 → 读回 `关闭`；写 2 → 读回 `最高音质` |
+| 预设里的 LDAC 档位能在重连后自动恢复 | `set_preset{ldacMode:2}` → 手动改「关闭」→ 断开重连 → `ldac=最高音质` |
+| 预设校验拒绝越界值 | `set_preset{ldacMode:3}` → `LDAC 档位必须是 0-2（…），收到 3` |
+
+### 4.1 插拔线实测（2026-10-23 02:3x–03:0x，需求 3 的验收证据）
+
+同一套代码、同一只耳机，用户手动拔/插 USB 线，`scripts/cdp-bt-stability.mjs` 每 2 s 采一次 `get_state`：
+
+| 场景 | 结果（全部实测） |
+|---|---|
+| 插线（音频走 USB，端点 `48 kHz · 立体声 · 32 bit`） | 连接成功；`set_anc_level(1)` 真写进设备（快照 `anc` 2→1）；**60 s 掉链 0 次** |
+| 拔线（音频走 A2DP，端点 `44.1 kHz · 立体声 · 16 bit`） | `wired` 正确变 `false`；写 ANC 生效；**60 s 掉链 0 次** |
+| 插回（用户插线瞬间） | **掉链 0 次**，`wired` 变 `true`，格式自动切回 USB，控制不中断 |
+
+配套修掉的三件事（都有真机现象支撑）：
+- **写 `0x49`（LDAC 档位）会让耳机重配音频链路 → BLE 立即断开**（`winble --bin order`：写完回包正常，之后每次写报 `0x800704C7` → `0x80000013`）。现在「任一写失败即判死链 + 每 4 s 自动重连」，实测 +6 s 自愈。
+- **广播名随状态变**：插线 `EDIFIER BLE`，纯蓝牙 `edif` → 匹配前缀只认 `EDIF`，否则误报「没有设备」。
+- **广播稀疏**：纯蓝牙时 3 s 窗口常扫不到（22 s 窗口 rssi −76 才见到一包）→ 连接时改一次长扫 18 s（拆多轮短扫没用：`BluetoothLEAdvertisementWatcher` 每次新建要预热 1–2 s）。
+
+## 5. Windows 侧 LDAC 的硬事实（需求「windows 要适配使用 LDAC 音质」）
+
+**本机实测**：Windows `26300.9711`；该耳机 A2DP 渲染端点绑定驱动 **`BthA2dpSrc`（`microsoft_bluetooth_a2dp_src.inf`）**；端点格式 **44.1 kHz · 立体声 · 16 bit**；`third_party_drivers=[]`。
+
+结论（可复现）：**微软自带 A2DP 栈只支持 SBC/AAC，本机系统侧并没有走 LDAC** —— 即使耳机侧已设为「最高音质」。
+
+- 检测手段（机器可读，不靠猜）：渲染端点 `Properties` 的 `{83da6326-97a6-4088-9453-a1923f573b29},3`（`DEVPKEY_Device_DriverInfPath`），值形如 `microsoft_bluetooth_a2dp_src.inf:00a2c5fc7d8ad5f7:BthA2dpSrc:10.0.26100.1:BTHENUM\{…}`；服务名以 `BthA2dp` 开头即「自带栈」。
+- 应用能做的：① 把耳机侧档位写对并在重连后自动恢复；② 如实展示系统侧事实与不一致；③ 给出第三方 A2DP 驱动（如 Alternative A2DP Driver）路径与「装好后点重新检测」的回路；④ `open_sound_settings` 一键打开系统声音设置。
+- 应用**做不到**：让 Windows 自带栈发 LDAC（无公开 API、无系统开关）。不要把 UI 文案写成「已启用 LDAC」。
+
+## 5.1 升级渠道（需求 14 的落地形态）
+
+用户明确要的是「**发布到 GitHub 就能推送到用户**」，不是自建服务器。因此 `app/src-tauri/src/update.rs` 同时认两种响应体：
+
+| 形态 | 判定 | 版本来源 | sha256 来源 |
+|---|---|---|---|
+| GitHub Release API（`…/releases/latest`） | 响应里有 `tag_name` + `assets` | `tag_name` 去掉 `v` 前缀 | `assets[].digest` 的 `sha256:` 后半段 |
+| 自建清单 `latest.json` | 其余情况 | `version` | `windows.sha256` |
+
+- 平台资产挑选：Windows 取第一个后缀为 `.msi`/`.exe` 的资产；Android 取第一个 `.apk`。
+- **GitHub 老资产没有 `digest` 字段** → 直接报「该资产没有 sha256 digest……请重新上传」，不盲装。这是刻意的：宁可让用户重发一次 Release，也不执行无法校验的二进制。
+- 已运行时验证（`scripts/cdp-gh.mjs`，标本 `obsidianmd/obsidian-releases` 的 latest）：识别形态 ✔、剥 `v` ✔、`version=1.14.5` ✔、`sha256=4b95aa85…` ✔、UI 出现「发现新版本 1.14.5」+ 安装按钮 ✔。
+- **未验证**：真下载自己仓库的包并安装（本机没有自有 Release）。私有仓库需要 token，当前不带鉴权。
+
+## 5.3 Android 侧的采样率与编码（需求 10 的真源更正）
+
+**`BluetoothA2dp` 没有公开的 `getCodecStatus()`** —— 这一点是对着 `android-36/android.jar` 的 `javap` 输出核对过的，不是记忆。所以 Android 上「此刻实际在用哪个编码」系统**不开放**，任何声称能读到当前编码的实现都是猜的。
+
+公开 API 能给的是两件事：
+
+| 信息 | API | 含义 |
+|---|---|---|
+| 协商出的可用编码集合 | `BluetoothA2dp.supportedCodecTypes`（每个 `BluetoothCodecType.codecName`） | 手机与这副耳机**共同支持**的编码，如 `SBC` / `AAC` / `LDAC` |
+| 端点支持的采样率 | `AudioManager.getDevices(GET_DEVICES_OUTPUTS)` 里 A2DP 端点的 `SampleRates` | 蓝牙 A2DP 输出端点声明的采样率集合 |
+
+因此 `get_codec_status` 命令（`app/src-tauri/src/commands.rs` + `BleBridge.kt` 的 `codecStatus`）返回：
+
+- `available`：是否读到端点信息；
+- `supportedCodecs`：上面那张表第 1 行；
+- `sampleRates` / `sampleRateHz`：第 2 行（Hz 升序，取最大值为上限）；
+- `endpoint`：A2DP 端点名；
+- `note`：明确写「读不到当前实际编码」。
+
+**不要**把 `supportedCodecs` 写成「当前编码」；那会让界面说谎。同理，协议侧的 `0x91`（HD 档）与 `0x48`（LDAC 档）本机 Windows 无回包（§8 第 1 条），在 Android 上也不应作为唯一来源。
+
+## 5.4 关于 `checkUpdate()` 的一处诚实性修正
+
+`App.svelte` 的 `checkUpdate()` 原来先看前端缓存的 `updateInfo.configured`，未配置就直接给「还没配置升级源」。当设置被别处写入（例如直接调 `set_settings`）时，界面会给出**假结论**。现在改为：先 `getUpdateInfo()` 刷新，再无条件问后端 `check_update`，返回 `null` 时才按 `configured` 区分「未配置」与「已是最新」。
+
+## 5.5 桌面集成（托盘 / 迷你定位 / 窗口按钮 / 滚动条）
+
+用户 2026-10-24 提的四条（m04846）：托盘、迷你模式要留边距、滚动条要跟主题、要有基本窗口按钮。
+
+- **托盘**（`app/src-tauri/src/tray.rs`）：`TrayIconBuilder` + 降噪/音效两组带勾选档位子菜单 + 「游戏模式（低延迟）」勾选项；另有「迷你模式 / 显示主窗口 / 重新连接 / 退出」。勾选状态由 `tray::refresh()` 按当前快照刷新；`Cargo.toml` 需 `tauri` 的 `tray-icon` feature。**左键点托盘不弹菜单**（`show_menu_on_left_click(false)` + `on_tray_icon_event`）：左键回主窗，右键弹菜单。
+- **迷你模式留白**：`commands.rs` 的 `FLOATING_GAP = 14.0`（逻辑像素），`place_floating()` 用 `monitor.work_area()` 拿**工作区**（自动排掉任务栏）再按物理坐标贴右下角。实测 2560×1440 @1.5 DPI：窗口 `336×159` 物理，`outer_position=(2210,1267)` → 右边距 14、下边距 14，都等于 14 逻辑像素。
+- **窗口按钮**：`capabilities/default.json` 的默认集**不含** `start-dragging / minimize / maximize / unmaximize / toggle-maximize / close`，必须显式加（否则前端 `getCurrentWindow().minimize()` 抛 `EXC Uncaught`）。`getCurrentWindow` 来自 `@tauri-apps/api/window`，不是 `webviewWindow`。
+- **关窗进托盘**：`lib.rs` 的 `on_window_event` 拦 `CloseRequested`（仅 `main`）→ `prevent_close()` + `hide()` + `emit("app-notice")`，前端弹提示条说明「还在托盘里跑」。
+- **滚动条**：`app/src/app.css` 的 `::-webkit-scrollbar*` 从主题令牌派生颜色。**不要写 `scrollbar-color`/`scrollbar-width`**——Chromium 121+ 见到标准属性就整体忽略 `::-webkit-scrollbar` 系列，圆角与内缩会一起丢。
+
+## 5.6 平台分离（Windows 版不打包 Android）
+
+用户要求（m06166）：「安卓版本不要加入到windows版本中来」；最终交付分别出 Windows 单文件 exe 与 Android APK（m06187）。
+
+- Rust 侧靠 `Cargo.toml` 的 `[target.'cfg(target_os = "android")'.dependencies]` 门控 `tauri-plugin-blebridge`，Windows 构建里根本不存在该 crate。
+- 前端靠 `MainView.svelte` 的 `isDesktop` / `isAndroid`（`navigator.userAgent` 判 `Android`）：配对、常驻通知、系统编码状态在 Windows 隐藏；端点格式、窗口按钮、拖拽区在 Android 隐藏。
+- **已验证**（`cargo tree` + `Select-String` 二进制）：Windows exe 里不含 `BleBridge` / `AncTileService` / `StatusNotificationService` / `com.edifier.ble` / `tauri_plugin_blebridge` 任何一个字符串。
+
+## 5.7 主题与水印（需求 15 / 16）
+
+- **主题三档**：`settings.rs` 的 `AppSettings.theme`（`dark` / `light` / `system`，默认 `dark`，`validate()` 只认这三个值）。前端 `app.css` 用 `:root[data-theme="light"]` 覆盖同一套令牌——**组件类里不许写死颜色**，否则换主题会漏项。
+- **`system` 必须在前端解析成 light/dark 再写 `data-theme`**（`App.svelte::applyTheme`），不能只靠 CSS `prefers-color-scheme`：那样「手动选深色」会被系统浅色顶掉，三档语义丢失。同时监听 `matchMedia('(prefers-color-scheme: light)')` 的 change，否则停在 `system` 时改系统主题界面不跟。
+- **水印**：`MainView.svelte` 末尾的 `#model-watermark`，显示条件 = `settings.watermark && snap.model`。三条硬约束：`pointer-events-none`（不挡点击）、`select-none`（不干扰复制）、`aria-hidden="true"`（读屏不念）。拿不到型号时不渲染，**不写「未知设备」**。
+- 运行时验收 `scripts/cdp-theme.mjs`（13 项全过）。两个坑：① 量主题底色要读 `--bg-0` 令牌，`getComputedStyle(document.body).backgroundColor` 恒为 `rgba(0,0,0,0)`（body 透明）；② 不能假设启动时未连接（应用会自动重连上次设备），水印条件要按 `get_state().model` 动态判。
+
+## 6. 需求状态表（用户原话 17 条）
+
+> **编号口径**：用户原话见 §6.0；更细的逐条证据（实现位置 + 测试名 + 日志）见
+> `docs/REQUIREMENTS_STATUS.md`。本节此前用的是「按实现模块归纳」的另一套 17 条编号，
+> 与用户原话错位（2026-10-24 审计发现并改正）——**不要再按模块编号写需求号**。
+
+| # | 需求（用户原话简写） | 状态 |
+|---|---|---|
+| 1 | 逆向获取协议和功能实现 | ✅ 三份协议文档（`docs/PROTOCOL_*.md`）+ `core` 实现；opcode 表 205 条自 `CommandIndex.java` 生成 |
+| 2 | 重新开发 Windows 应用 + 安卓版 | 🟡 Windows **可运行并真机验证**（单文件 exe）；Android APK 已构建且完成 Android 16 适配（§2.1），本机 `adb devices` 为空 → **零运行时验收** |
+| 3 | 有线连接时一样能控制耳机（可用蓝牙控制） | ✅ **真机端到端验收**：插线/拔线/插回三态控制全程在线、60 s 掉链 0 次（§4.1） |
+| 4 | 优先适配 W820NB 双金标，基础功能齐全、正确运行 | ✅ 产品库 id=187；能力位驱动的功能开关按 `0xD8` 实测值渲染 |
+| 5 | 再适配其它型号（TWS / 头戴等不同形态） | 🟡 产品库 345 型号、「支持的型号」可检索；**真机只验过 W820NB 双金标**，TWS 路径仅有单测 |
+| 6 | 支持现有 + 后续固件的绝大部分功能（尤其 ANC、EQ） | 🟡 ANC/EQ/电量/LDAC/定时/风噪/省电/GATT 已封装并验证；但 `opcodes.rs` 205 条里实际封装 27 条（≈13%），游戏模式/触控/改名/OTA 只有构造器**无调用点** |
+| 7 | 挂件功能（桌面悬浮窗） | ✅ 真机验证：右下角留白 14 px、`alwaysOnTop`、全局快捷键开关 |
+| 8 | Windows 不专门适配蓝牙/WiFi，用系统自带 | ✅ 走 WinRT（`winble`），不自带蓝牙栈 |
+| 9 | 显示当前采样率、LDAC 相关设置 | ✅ 采样率取系统端点格式（Windows 注册表 / Android `BluetoothCodecStatus`）；LDAC 面板 + 预设档位。`0x91`/`0x48` 本机无回包 → 界面显式写「未读到」，不填推测值 |
+| 10 | 安卓通知栏快捷开关：切降噪 + 显采样率 | 🟡 `StatusNotificationService.kt`（通知内三档降噪 + 电量 + 采样率）+ `AncTileService.kt`（磁贴）；dex/manifest 已核对，**未上真机** |
+| 11 | 安卓实现官方 App 功能（我的设备/支持设备/配对弹窗/小组件） | 🟡 Windows 侧「我的设备」「支持的型号」CDP 验证通过；Android `bond()` 配对、`StatusWidget` 小组件、磁贴**仅编译** |
+| 12 | UI 类似参考图，可加动漫元素 | ✅ 令牌 + 扫描线 + 自绘标题栏；视觉只能用 DOM/a11y 断言（无截图能力） |
+| 13 | 支持现代蓝牙版本（5.4 / 6.0） | ✅ 不锁版本：Windows 走系统 RFCOMM/GATT，Android 走系统 BLE；未做 5.4/6.0 专属特性（如 LE Audio） |
+| 14 | 检查更新，更新留个渠道 | 🟡 https 清单 + **GitHub Release 直读** + sha256 校验 + 启动安装器；安全闸门全部运行时验证，**顺利路径（真清单+真安装包）未验**（无自建更新服务器） |
+| 15 | 深色模式、多语言 | ✅ **深色/浅色/跟随系统三档已实现并运行时验证**（`settings.theme` + `:root[data-theme]` 令牌 + 设置卡按钮，见 §5.7）。**多语言经用户 2026-10-24 明确：只需要中文**（m06477）→ 不构成缺口，界面与错误文案保持中文即可，不要再引 i18n 层 |
+| 16 | 水印功能（型号显示在右下角） | ✅ **已实现并运行时验证**：`#model-watermark` 固定右下角、`pointer-events-none` + `select-none`、开关在设置卡（`settings.watermark`，默认开） |
+| 17 | 后续计划：桌面歌词 | ❌ 未实现（无计划落点） |
+
+### 6.0 用户原话（照抄，作为编号基准）
+1. 逆向获取其中的协议和功能实现。2. 重新开发一款 windows 应用程序以及安卓版软件。
+3. 要求支持有线连接时一样能实现控制耳机，控制方式可以为蓝牙控制。4. 优先适配 W820NB 双金标版，软件的基础功能齐全，正确运行。
+5. 然后适配其它型号，包括 tws 以及头戴式等不同形态的耳机。6. 要支持耳机现在已有以及后续新固件的绝大部分功能，尤其是 anc、eq 等。
+7. 软件要实现挂件功能，例如桌面悬浮窗。8. windows 不需要专门适配蓝牙、wifi 等，使用系统自带的。
+9. 要能够显示当前的采样率，ldac 的相关设置。10. 安卓版要在通知栏里加入快捷开关，可以切降噪模式，显示当前采样率，类似官方 app。
+11. 安卓版要能实现官方 app 的功能，例如我的设备、支持设备、配对弹窗、小组件等。12. UI 要类似图 1，可以添加动漫元素，好看就行。
+13. 支持现代的蓝牙版本，例如 5.4、6.0。14. 软件要加一个检查更新功能，更新留个渠道即可。
+15. 深色模式，多语言。16. 水印功能，例如将耳机型号作为水印显示在右下角。17. 后续计划：桌面歌词。
+
+## 7. 踩过的坑（省下重来的时间）
+
+- **`snapshot()` 只反映 `pump()` 之后的状态**。连接后先读 `capabilities` 就是 `None`，会把「支持 LDAC」误判成不支持（现场日志：`[preset] 该机型未声明支持 LDAC，跳过预设档位 2`）。`connect_device` 现在先 `pump()` 再套预设。
+- `flush` 必须全局串行（`FLUSH_GATE`），否则泵 tick 与命令层各开一个 RFCOMM 会话互相抢回包。
+- `BB` 回包要按 BB 头**重算 CRC**；直接把 AA 首字节改 BB 会导致整帧被 `FrameAssembler` 丢弃（表现为「flush 成功但快照全空」）。
+- MAC 从 `DEVPKEY` 的接口实例路径里解析时，要取**最后一段里的 12 位十六进制**（`…&0&CC14BC1E960E`），取第一段会拿到空值。
+- svelte-check：变量名叫 `state` 会和 `$state` rune 冲突（`Cannot use 'state' as a store`），本仓库统一用 `snap`。
+- `RegValue.bytes` 是 `Cow<[u8]>`；`Candidate.blob` 需要 `.to_vec()`。
+- 函数参数上**不能写 `///` 文档注释**（只允许 `cfg`/`allow` 等内置属性），要写 `//`。
+- 产品库里「纯 USB-C 有线型号」的 UUID 是**空串**而不是 null，`Product::gatt()` 必须过滤空串。
+- 音效/ANC 预设要等 `0xD8` 回包拿到组号后才能发 `0xC1`，连接瞬间不要猜组号。
+- **`DeviceInformation::GetDeviceSelector()`（LE 全量）只会列出「已配对」或「正在广播」的设备**：本机实测其它设备 602 条、LE 专项 0 条——所以「枚举到 0」不等于枚举坏了，是耳机没在广播。
+- **不能靠 `BluetoothSetServiceState` 主动拉起经典链路**：本机实测 A2DP/AVRCP/HFP 返回 `87`(ERROR_INVALID_PARAMETER)、HSP 返回 `1060`(ERROR_SERVICE_DOES_NOT_EXIST)，`fConnected` 仍为 false。别在这条路上再花时间。
+- **WinRT 的 `IAsyncOperation` 不是 `Send`**：不能直接在多线程运行时里 `.await`；统一走 `spawn_blocking` + 单线程运行时（`ble.rs::local_runtime`、`winble::request_isolated` 都是这个手法）。
+- `BluetoothGetDeviceInfo` 的 `fConnected` 是判断「Windows 到底连没连上耳机」的唯一可靠来源（PnP 里那些 `BTHENUM\...` devnode 在断开后依然存在，不能当连接证据）。
+- **音频端点拔线后不会从注册表消失**，只会改 `MMDevices\Audio\Render\{guid}` 的 `DeviceState`（1=ACTIVE 2=禁用 4=不存在 8=未插入）。只判断「键存在」会让「已插线」永远为真（现场：用户已拔线，界面仍显示已插线）。`audio::endpoint_active()` 只认 `1`，并有单测锁住 2/4/8。
+- **任何一次写失败都必须判死链**。旧逻辑只匹配「连不上/拒绝/未成功」几种文案，而真实失败文案是 `HRESULT(0x80000013)`（该对象已关闭）——于是 `is_connected()` 恒真，界面「连着却点不动」，泵循环也不重连。
+- **写失败后要一直重试重连，不能只试一次**：写完 `0x49` 后耳机短暂停广播，立刻重连会报「没有找到 SPP 服务」。冷却 4 s 的循环重试才自愈。
+- **坏回包不能用 `None` 覆盖已知值**：`session.rs` 的 EQ 分支原来写 `= parse_eq(..)`，一条空载荷回包就把界面档位抹掉（插拔线后 EQ 变空白）。已有单测 `bad_eq_reply_keeps_last_known_level`。**电量分支有同一个毛病**（`= parse_battery_percent(..)`，`0xFF` 这种越界值会把已知电量抹成 `--`），2026-10-24 审计发现并改成 `if let Some(..)`，单测 `out_of_range_battery_reply_keeps_last_known_percent`。**新增任何解析分支都要问一句：解析失败时该保留旧值还是清空。**
+- **不支持的能力必须拒绝发帧，不能静默成功**：`set_in_ear` 现在先看 `0xD8` 的 `in_ear` 位，false 就 `Err("该机型未声明支持入耳检测（0xD8 能力位 in_ear=false），未发送命令")`。本机 W820NB 双金标实测 `in_ear=false`，所以这条分支真会走到。反过来 **`one_to_two` 没有已取证的能力位，就不要假装门控**——照常下发，并在注释里写明「由设备自行决定」。
+- **手工 `cargo build --release` 出来的 exe 会继续用 devUrl**（本机实测 CDP 里 URL 是 `http://localhost:1421/`），一旦没开 dev server 就白屏。原因：Tauri 靠 `custom-protocol` feature 切到内嵌资源，而 `tauri build` 才会自动加它。已在本仓库 `app/src-tauri/Cargo.toml` 加 `[features] default = ["custom-protocol"]`，所以现在 `cargo build --release` 也是内嵌资源（实测 URL 变 `http://tauri.localhost/`）。**交付前必查这一条**。
+- **设置保存必须走字段补丁**：`onsavesettings(patch: Partial<Settings>)`，由 `App.svelte::saveSettings` 合并到最新状态再落盘。旧写法 `{...settings, x}` 用的是 MainView 拿到的**旧 prop**，用户连着改两项（先主题再水印）时第二次会把第一项写回旧值——真丢过设置，`scripts/cdp-theme.mjs` 的复原步骤先暴露了这个现象。- **托盘要 `tauri` 的 `tray-icon` feature**；`CheckMenuItem::with_id` 的勾选态要自己按快照刷（`tray::refresh()`），菜单不会自动跟随。
+
+## 8. 未验证 / 不能吹的点
+
+1. `0x91`（HD 编码档查询）本机 **能力位 `D8[22] bit0` 不存在** → 一律不发，UI「耳机自报档位」显示「未读到」。`0x48`（LDAC 查询）在 2026-10-27 的 BLE 实测**有回包**（`BB 02 48 01`，标准音质）；旧结论「本机无回包」至少是状态相关的，读取端仍必须容忍超时。
+2. ANC 组 13 的**完整语义**未取证（只知道字节是组表下标）：UI 用「模式 1..5」+ 明示「组 13 语义以设备能力位为准」。
+3. `0xD1` 定时关机的**单位**（分钟/半小时）未确证；当前按分钟。
+4. `0xD8` 的 `[20]` 之后位域未取证 → 一律 `false`，不谎报能力。
+5. ~~需求 3（插线仍可控）未验证~~ → **已实测通过**（§4.1）。仍缺一项：耳机**正在播放音乐**且插线时，切换 ANC/EQ 是否仍即时生效（本轮只验证了静置与写入，没在有音频流时压测）。
+6. 升级渠道的**顺利路径**未验：没有真清单服务器与真 `.exe`/`.msi`，所以「下载成功 → sha256 匹配 → 启动安装器」这一段只有代码与单测，没有端到端证据。安全闸门（http 源、非 msi/exe 后缀、sha256 形状、证书文件解析）**已逐条运行时验证**（见 §4.2）。
+7. Android 产物已构建（aarch64 APK，见 §2），但**没有任何真机/模拟器跑过**：`adb devices` 返回空。静态证据只到这些程度——合并清单含 `AncTileService` / `StatusNotificationService` / `StatusWidget` 三个组件与 `FOREGROUND_SERVICE*` / `POST_NOTIFICATIONS` 权限；`classes5.dex` 里含 `StatusNotificationService` / `AncTileService` / `SysAudio` / `AncFrames` 四个类；`res/layout/notification_status.xml` 已打包。**「通知长什么样、点按钮有没有反应」仍属未验证**。
+   Android 16 适配的**静态侧已实测**（16 KB 页对齐、`targetSdk 36`、`zipalign -P 16` 通过，见 §2.1），但**真机上的 edge-to-edge 观感与通知栏布局仍未看过**。
+8. 倒计时/悬浮窗的界面点击验收未做（dev server 需重启）。
+9. 常驻通知的采样率显示的是**端点支持的采样率上限**（`SysAudio.maxSampleRate`），不是「此刻正在放的那一档」——Android 公开 API 不给后者，所以文案写「采样率」而不写「正在播放」。
+10. 需求 15（主题）、16（水印）已于 2026-10-24 实现并运行时验证（§5.7）；**多语言按用户决定不做（只要中文）**。仍空着的是 **需求 17（桌面歌词）**——用户自己标为「后续计划」，且前置条件（Windows SMTC 读媒体信息 + 新置顶窗）还没铺。
+11. **需求 6「绝大部分功能」在数量口径上仍没做到**：`core/src/commands.rs` + `app/src-tauri` 共出现 29 个不同 `op::` 常量，`opcodes.rs` 全表 205 条。2026-10-27 已把 `0x08/0x09`（游戏）、`0xC9`（名称）、`0xC6`（版本）接入 IPC/UI 并真机验证；`TAP_QUERY/TAP_SET`（0xF0/0xF1）与 `NAME_SET`（0xCA）仍只有构造器、无调用点；OTA 完全没落地。ANC/EQ/电量/LDAC/定时/游戏/名称/版本这几条有真机证据。
+12. `set_in_ear` 的新门控只在本机 `in_ear=false` 的设备上走过「拒绝」分支；**「支持侧」走不到**（本机不支持），所以那条成功路径仍属未验证。
+13. TWS 形态（左右耳 + 充电盒三路电量、`0xF2` 设备状态）只有 `core` 单测，**没有 TWS 真机**。
+14. 重连后 `is_minimized` 仍报 `true`（`getCurrentWindow().unminimize()` 之后），不影响用户手动还原，但说明该状态位不可信——别拿它做逻辑判断。
+
+## 9. 下一步
+
+1. ~~复现「插线 + 蓝牙控制」~~ → 已复现并通过（§4.1）。下一步是在**有音乐播放**时压测切模式，并补 `0x91` 在播放中的回包观察。
+2. **补需求 15/16/17**（用户 17 条里唯一整体空着的三条）：深色模式切换 + 多语言（i18n 词表）、右下角型号水印、桌面歌词（沿用悬浮窗机制 + 媒体信息）。
+3. **提高需求 6 的覆盖面**：`game_mode`（0x08/0x09）与 `name` 读取（0xC9）/固件版本（0xC6）已于 2026-10-27 接入并真机验证（§12）；仍剩 `tap`（0xF0/0xF1，回包布局未真机验证）、改名写入（0xCA，需 20 字节分包）、提示音/OTA（未取证或高风险）。
+4. Windows：快捷键自定义的运行时点按验证；`0x91` 若在「正在播放音频」时有回包则补采样率真值。
+5. Android：APK 构建链路已跑通（SDK `D:\Tools\android-sdk`，NDK `27.0.12077973`，JDK `D:\Tools\jdk17`），aarch64 APK 已产出（§2），**Android 16 适配已完成并静态实测**（§2.1）；**下一步需要一台安卓真机**（`adb devices` 为空）才能验收通知栏常驻通知 / 磁贴 / 小组件 / 权限弹窗 / 配对弹窗 / edge-to-edge 观感。
+6. ~~升级渠道真正实现~~ → 已实现（`update.rs` + `core/version.rs`），安全闸门已验；**若要真发布**：准备一个 https 清单 + 真安装包与 sha256，再验一次顺利路径（`scripts/cdp-update.mjs` 可直接改用）。
+7. 交接纪律：改接口先改 `app/src/lib/api.ts` 与 `types.ts`（唯一 IPC 出口），Rust 侧 `Result<T, String>` + 中文错误；改协议必须回到 `docs/PROTOCOL_*.md` 补依据。
+
+## 10. 文档地图
+
+| 文档 | 内容 |
+|---|---|
+| `docs/PROTOCOL_SOURCE_8.5.3.md` | 协议来源：包结构、帧格式、CRC 种子、广播解析、opcode 表出处 |
+| `docs/PROTOCOL_PAYLOADS_8.5.3.md` | 41 条 opcode 的载荷/回包字节布局（每条带 APK 文件名+方法名+行号） |
+| `docs/CAPABILITY_MATRIX_8.5.3.md` | 产品库 345 型号 × 72 字段的统计、W820NB 行、`0xD8` 113 位能力位全表 |
+| `docs/FEATURE_PARITY.md` | 官方 App ↔ 本项目的功能对齐审计（P0/P1 缺口清单） |
+| `docs/REQUIREMENTS_STATUS.md` | 用户 17 条需求的逐条状态 + 证据分级 + 未实现与卡点（**需求口径以它和 §6.0 为准**） |
+
+## 11. 2026-10-25 本轮：用户 7 条反馈的处理状态与新增机制
+
+用户原话见 `docs/REQUIREMENTS_STATUS.md` 引用的 m06497。逐条落点：
+
+| # | 用户反馈 | 现状 | 证据/位置 |
+|---|---|---|---|
+| 1 | Windows 音效预设有问题；BLE 通道老是不可用 | 根因是**档位表被硬编码**（旧码把「自定义」当成第 5 档，而 W820NB 的 EQ 组 1 只有 经典/流行/古典/摇滚 四档）＋ BLE 只扫一轮 | `core/src/tables.rs`（官方 `ProtocolConfigurations.getEQ/getANC` 转录）；`app/src-tauri/src/ble.rs` 的 `Engine::connect` 两轮扫描（18 s + 8 s） |
+| 2 | 没有开机与预设，只有三种模式 | 模式集改为**按组表生成**（组 13 = 标准/降噪/可调增益环境声/人声增强），预设支持 ANC 档位；开机自启走注册表 Run | `core/src/tables.rs`、`app/src-tauri/src/autostart.rs`、`preset.rs::want_anc` |
+| 3 | 连上后没自动切标准模式 | 新增设置项 `autoStandardOnConnect`（默认开），连上后按组表默认档下发 | `commands.rs::connect_impl`、`settings.rs` |
+| 4 | 迷你模式里不能切模式/音效 | 悬浮窗已加模式/音效切换（档位来自 `ancModes`/`eqPresets`）；**真机未验**（写这条时耳机不在广播） | `app/src/components/FloatingView.svelte` |
+| 5 | 没有实时显示当前模式/音效名称 | `StateDto` 增加 `ancName`/`eqName`/`ancModes`/`eqPresets`，主窗与悬浮窗直接显示名称 | `commands.rs::to_dto` |
+| 6 | 迷你窗与主窗应只显示一个、可互切、托盘可切 | `set_window_mode("main"|"floating")` 互斥；托盘勾选项 + 主窗「悬浮窗」按钮 + 悬浮窗「主窗」按钮 | `commands.rs::set_window_mode`、`tray.rs` |
+| 7 | 思考添加实用功能 | 本轮加了两项：**单实例守卫**（第二个实例不抢独占通道，只请求已有实例亮主窗）与**托盘「重新连接」** | `lib.rs::single_instance_guard`、`commands.rs::reconnect_last` |
+
+### 新增机制的两条纪律
+1. **档位名称只能来自组表**：`edifier_core::tables::{anc_name, eq_name}`，组号来自 `0xD8` 的 `payload[0]&0x0F` 与 `payload[13]`。组号未知时 UI 显示「模式 N / 音效 N」并说明原因，**不许再硬编码中文档位名**。
+2. **单实例是硬约束**：控制通道（BLE/SPP）独占，两个进程会互相挤掉，表现就是「BLE 老是不可用」。`instance.lock` 用标准库 `File::try_lock`，进程退出由系统回收，不留死锁。
+
+### 本轮门禁（实测）
+- `cargo test -p edifier-core` → **82 passed**（补发查询两条测试后）
+- `cargo test -p edifier-connect-next` → **49 passed / 1 ignored**
+- `pnpm run check` → **0 errors 0 warnings**
+- `cargo build --release --manifest-path app/src-tauri/Cargo.toml` → 单文件 exe（`target/release/edifier-connect-next.exe`）
+- 单实例实测：起第二个进程后进程数仍为 1，`focus.req` 被 pump 消费
+
+### 2026-10-25 23:0x 补记：两个把自己坑了的问题
+
+3. **构建产物必须先核对时间戳，否则「改了代码但调用没变」会骗你很久。**
+   实测：`target/debug/edifier-connect-next.exe` 的时间戳停在 `2026-10-24 02:40`，而 `app/src-tauri/src/settings.rs` 里的
+   `theme` / `watermark` / `autoStandardOnConnect` / `autoConnectLast` / `launchAtStartup` 五个字段是 10-24 05:12 之后才加的——
+   **一直没进二进制**。表现是通过 CDP 调 `get_settings` 只回 3 个键，看起来像「保存丢字段」的后端 bug，实际是后端是旧的。
+   根因：运行中的进程占着 exe（重建时 cargo 只能更新 `deps/` 下的副本），而 **`cargo test` 根本不重建 bin**。
+   **纪律**：给用户验证前先看 `(Get-Item target\debug\edifier-connect-next.exe).LastWriteTime` 是否晚于最近一次源码改动；
+   要重建先 `Stop-Process -Name edifier-connect-next,msedgewebview2`。**`cargo test` 不能替代 `cargo build -p edifier-connect-next`。**
+   连带影响：此前若干次 CDP 验收可能跑在旧后端上，凡涉及「设置字段 / 档位表 / 自动标准 / 预设生效」的结论都要用新二进制重验。
+
+4. **`0xCC` / `0xD5` 查询在真机上偶发无回包，只发一次就永远是「未知」。**
+   `core/src/session.rs` 新增 `reprobe_missing_levels()`：`anc_level` / `eq_level` 为空时每跳补发一次查询，上限 8 次
+   （≈2.4 s @300 ms 泵），拿到值立刻停手（避免把「一条命令一次会话」的通道喂成查询风暴）。
+   锁定测试 `missing_levels_are_reprobed_then_capped_then_stopped`（会补发 / 有上限 / 拿到即停）。
+   这是「连上后界面显示未知档位、音量锁不生效」的根因之一——设备不是不支持查询，是丢包。
+
+## 12. 2026-10-27 本轮：游戏模式 / 设备信息 / 能力位纠正
+
+### 12.1 完成内容
+
+| # | 改动 | 位置 |
+|---|---|---|
+| 1 | **游戏模式真正可用**：能力位 `D8[17] bit6`、查询 `0x08`、设置 `0x09`、`StateDto.gameOn/gameGroup`、主窗开关 | `core/src/commands.rs`、`core/src/session.rs`、`app/src-tauri/src/commands.rs::set_game_mode`、`app/src/components/MainView.svelte#chk-game-mode` |
+| 2 | **设备名/固件版本**：`0xC9`/`0xC6` 只读查询，按能力位补查，主窗「设备信息」卡 | `Session.device_name/firmware_version`、`StateDto.deviceName/firmwareVersion`、`refresh_device_info` |
+| 3 | **能力位表纠正**：byte17 bit6 游戏位（旧版写死 false 是错的）、byte20 bit7 双设备、byte18 bit4 风噪、byte22 bit0 HD 档、byte2 bit0 名称、byte3 改名类型、byte16 触控组号、byte25 bit2 插线状态、byte30 bit7 杜比需求 | `core/src/commands.rs::Capabilities`；出处见 `docs/CAPABILITY_MATRIX_8.5.3.md` §5.3.1 |
+| 4 | **双设备开关不再假装能用**：后端按 `D8[20] bit7` 拒绝发帧，前端标注「该机型未声明支持」 | `set_one_to_two`、`MainView.svelte` |
+| 5 | **修掉「连上后补查不发」**：`connect_impl` 里的 `session_pump_first` 把首轮 `Capabilities` 更新消费掉了，后台泵看不到，导致 `0x91/0x48/0xC9/0xC6/0x08` 从未发出。现在连接成功后显式 `capability_queries()` 排队 | `connect_impl`（设备信息记录之前） |
+| 6 | **`0x91` 不再按 LDAC 位发**：只认 `D8[22] bit0`（W820NB 回包 21 字节，没有这一位）；否则超时 | `Session::capability_queries` |
+| 7 | **回包超时 ≠ 死链**：`flush` 只对写入失败判死链；`等回包超时`/`设备没有回应` 记录后继续发下一条 | `app/src-tauri/src/ble.rs::is_reply_timeout` |
+| 8 | **游戏回包字节序纠正**：`0x08` 是 `[sceneIndex, (groupIndex?)]`，简单机型只有 1 字节；`0x09` 回 `[sceneIndex]`。旧实现按 `[group, scene]` 解析，永远读不到可用开关 | `parse_game_state`、`Session::apply` |
+
+### 12.2 真机证据（W820NB 双金标 `CC:14:BC:1E:96:0E`）
+
+1. **能力位**（`smoke`，BLE）：`game=true wind_noise=false one_to_two=false name=true version=true rename=Bytes30Package tap_group=15 headset_state=false scene_dolby=false`；`nc_group=13 / eq_group=1 / ldac=true / lhdc=false / in_ear=false`。
+2. **名称/版本**：`[INFO] name=Some("EDIFIER W820NB 双金标版") firmware=Some("3.0.3")`。
+3. **游戏状态**：`0x08` 回 `BB 02 08 00 20 DE`（payload 1 字节 `[0]`）；SPP 下开 `0x09:01` 回 `BB 02 09 01 20 E0`，关 `0x09:00` 回 `BB 02 09 00 20 DF`；重连后查询分别读到 `01/00`。
+4. **UI 闭环**：`scripts/cdp-game-info.mjs` → **13/13 通过**；通过主窗 `#chk-game-mode` 点开→点关，`get_state` 回读 `gameOn=true/false` 一致，结束时设备已关闭。UI 同时显示设备名、固件版本，双设备开关为禁用并标注原因。
+5. **链路稳定性**：`0x48`（LDAC 查询）2026-10-27 BLE 实测**有回包**（`BB 02 48 01`，标准音质）；`0x91` 因能力位不存在从不发送。切换游戏模式会让耳机短暂重配链路，紧接的 1–2 条命令可能无回包；现在「无回包」不再判死链。
+
+### 12.3 门禁（本轮实测）
+
+- `cargo test -p edifier-core` → **95 passed**
+- `cargo test -p edifier-connect-next` → **51 passed / 1 ignored**（2026-10-27 第二轮：含媒体动作解析）
+- `pnpm run check` → **0 errors 0 warnings**
+- `pnpm run build` → 通过（dist 已更新）
+- `cargo build -p edifier-connect-next` → 通过
+- `node scripts/cdp-game-info.mjs` → **13/13**（真机 UI）
+
+### 12.4 新增纪律
+
+1. **`0x91` 只能由 `D8[22] bit0` 触发**，不要拿 LDAC/LHDC 位代替；发出去没人回时也不能判死链。
+2. **回包超时 ≠ 链路故障**。写失败（HRESULT/拒绝/未成功）才判死链；超时要继续发后续命令，否则查询队列会被一条慢命令堵死。
+3. **连接首轮 `0xD8` 的补查必须在 `connect_impl` 显式排队**。后台泵只在 `updates.contains(Capabilities)` 时补查，而首轮更新已被 `session_pump_first` 消费。
+4. **游戏回包是 `[sceneIndex, (groupIndex?)]`**，简单机型 1 字节；不要把第一批字节当组号。
+5. **能力位同名不同叫法要写清**：`isSupportScene`（lib SDK）= `isSupportGameMode`（product_connect），同一字节同一 bit。
+6. **改名写入前先做传输层 20 字节分包**：W820NB 的 `rename_type=2`（30 字节上限、需分包、需重启），广播名会变，不能未经真机验证就开放。
+
+### 12.5 仍未做/未验
+
+1. 改名写入 `0xCA`（协议已取证，缺 20 字节分包与改广播名后的重连策略）。
+2. 触控映射 `0xF0/0xF1`（回包布局未真机验证；本机 tap 组 15 但灵敏度位为 0）。
+3. 带场景组的机型（`0x08` 回包 group>0）需要官方 `SceneModeConfiguration` 场景表。
+4. 风噪 `0x5C/0x5D`、入耳 `0xFB/0xFC`、双设备 `0x7C/0x7D` 的**支持侧**成功路径（本机都是 false，只走到拒绝分支）。
+5. Android 真机、TWS 真机、耳机 OTA 仍未验收（同 §8）。
+6. 游戏模式开/关时链路会短暂重配；`set_game_mode` 当前只发 `0x09` 并用回包更新状态，没有再补一次 `0x08`。真机复测 13/13 已覆盖，但若未来遇到回包丢失，仍以 `refresh_device_info` 兜底。
+
+## 13. 2026-10-27 第二轮：系统媒体控制 + 托盘补齐
+
+### 13.1 完成内容
+
+| # | 功能 | 位置 |
+|---|---|---|
+| 1 | **Windows 系统媒体信息（SMTC）**：标题/歌手/专辑/来源/播放状态/可用控制 | `app/src-tauri/src/media.rs`、命令 `get_media_info` |
+| 2 | **媒体控制**：播放/暂停/上一首/下一首（`TryPlay/Pause/SkipNext/SkipPrevious`） | `media_control`，动作只接受固定枚举 |
+| 3 | **主窗「正在播放」卡**：与耳机连接状态无关，掉线时也能控制媒体 | `MainView.svelte` 顶部（`{#if media && media.available}`） |
+| 4 | **悬浮窗媒体行**：⏮/⏯/⏭ + 标题/歌手；悬浮窗高度 150 → 184 | `FloatingView.svelte`、`tauri.conf.json` |
+| 5 | **悬浮窗尺寸/关闭修正**：显示时显式 `set_size`（show 前后各一次），✕ 改为 `hide`（不再销毁 webview） | `commands.rs::set_floating_size/show_floating_only`、`FloatingView.svelte`、`capabilities/default.json` 加 `allow-hide` |
+| 6 | **托盘左键回主窗、右键菜单** | `tray.rs`：`show_menu_on_left_click(false)` + `on_tray_icon_event` |
+| 7 | **托盘「游戏模式（低延迟）」勾选项** | `tray.rs`，按 `D8[17] bit6` 启用/勾选，点击调用 `set_game_mode` |
+
+### 13.2 验收证据
+
+1. **媒体正路径**（本机无正式播放器，用 PowerShell WinRT `MediaPlayer` 循环播放 `C:\Windows\Media\Alarm01.wav`）：
+   - `get_media_info` → `available=true, sourceApp="powershell.exe", playing=true, canPause=true`；
+   - `media_control("pause")` → 再读 `playing=false, canPlay=true`；`media_control("play")` → `playing=true`。
+   - 说明：PowerShell MediaPlayer 不提供 WAV 元数据，`title/artist` 为 null；**真实播放器（Spotify/Edge 等）的标题与封面未验**。
+2. **UI**：`node scripts/cdp-media.mjs` → **6/6**；
+   - 主窗出现「正在播放」卡（耳机掉线时也出现）；
+   - 悬浮窗 `innerHeight=184`、`scrollHeight=184`，无纵向溢出；
+   - 通过悬浮窗 `#btn-float-media-toggle` 点击暂停/播放，`get_media_info` 回读 `playing=false/true` 一致。
+3. **悬浮窗尺寸/关闭**：首次显示 184；点 ✕ 后 target 仍在（hide）；再次「迷你模式」恢复 184。
+4. **托盘**：启动日志 `[tray] 已创建托盘图标（菜单：降噪模式 / 音效预设 / 游戏模式 / 迷你模式 / 显示主窗口 / 重新连接 / 退出）`；**原生托盘菜单未做 UI 自动化点按**，左键回主窗与「游戏模式」菜单只能算「已接线、编译通过」，未点按验收。
+5. **门禁**：`cargo test -p edifier-core` 95、`cargo test -p edifier-connect-next` **51 passed / 1 ignored**、`pnpm run check` 0/0、`pnpm run build` 通过、`cargo build` 通过。
+
+### 13.3 新增纪律/坑
+
+1. **同步 Tauri 命令里不要 `WebviewWindowBuilder::build`**：会阻塞主线程（实测页面挂起）。悬浮窗由启动配置创建；前端 ✕ 改成 `hide`，不要走「按需重建」。
+2. **悬浮窗尺寸只改配置不够**：本机实测配置 184、隐藏时为 154；`show()` 前后各 `set_size` 一次才稳定在 184。
+3. **媒体卡不要放在「已连接」分支**：媒体播放与耳机连接无关；放主内容顶部，掉线时仍可控制。
+4. **SMTC 只在 Windows**；Android 返回 `available=false`，悬浮窗显示「媒体控制仅 Windows 可用」。
+5. **媒体轮询 3 s**：每次读取都走一次 WinRT 会话查询；不要做成 300 ms 级轮询。
+6. **播放器可以拒绝控制**：`Try*Async` 返回 false → 中文报错，不假装成功。按钮置灰依据 `canPlay/canPause/canNext/canPrev`。
+
+### 13.4 仍未做/未验
+
+1. **真实播放器的媒体元数据**（标题/歌手/专辑）与封面：只验过 PowerShell MediaPlayer（无元数据）。
+2. **托盘原生菜单点按**：左键回主窗、游戏模式勾选项未做 UI 自动化；逻辑已有编译与启动日志。
+3. **桌面歌词（需求 17）**：媒体信息已打通，但歌词来源（SMTC 时间轴 + LRC/平台接口）和置顶歌词窗仍未排期。
+4. **Android 媒体控制**：没有对应系统 API 封装，当前隐藏/显示「仅 Windows 可用」。

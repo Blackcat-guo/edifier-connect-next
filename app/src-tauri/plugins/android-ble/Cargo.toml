@@ -1,0 +1,18 @@
+[package]
+name = "tauri-plugin-blebridge"
+version = "0.1.0"
+edition = "2021"
+description = "Android BLE GATT 桥（把 Kotlin 的 BluetoothGatt 暴露给 Rust 传输层）"
+# tauri-plugin 的 build 脚本要求 links 与包名一致，否则直接失败。
+links = "tauri-plugin-blebridge"
+
+[lib]
+name = "tauri_plugin_blebridge"
+
+[build-dependencies]
+tauri-plugin = { version = "2", features = ["build"] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
