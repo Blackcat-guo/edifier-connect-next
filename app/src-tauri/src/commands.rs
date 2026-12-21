@@ -1114,6 +1114,7 @@ fn show_main_only(app: &AppHandle) -> Result<bool, String> {
         .get_webview_window("main")
         .ok_or_else(|| "主窗未创建".to_string())?;
     main.show().map_err(|e| format!("显示主窗失败：{e}"))?;
+    #[cfg(desktop)]
     let _ = main.unminimize();
     let _ = main.set_focus();
     if let Some(floating) = app.get_webview_window("floating") {
