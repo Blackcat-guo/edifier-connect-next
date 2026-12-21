@@ -16,18 +16,31 @@ pub fn apply(enabled: bool) -> Result<(), String> {
     const VALUE_NAME: &str = "EDC-Next";
 
     let hkcu = RegKey::predef(HKEY_CURRENT_USER);
-    let key = hkcu
-        .open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE)
-        .map_err(|e| format!("打开注册表 Run 键失败：{e}"))?;
 
     if enabled {
         let exe = std::env::current_exe()
             .map_err(|e| format!("取当前程序路径失败：{e}"))?;
         // 用引号包住路径：路径里有空格时否则会被 Windows 当成多个参数。
         let value = format!("\"{}\"", exe.display());
+        // 全新用户配置里 Run 键可能根本不存在（CI runner 就是这种情况），
+        // 这时要建出来，不能直接报错。
+        let key = match hkcu.open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE) {
+            Ok(k) => k,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => hkcu
+                .create_subkey(RUN_KEY)
+                .map(|(k, _)| k)
+                .map_err(|e| format!("创建注册表 Run 键失败：{e}"))?,
+            Err(e) => return Err(format!("打开注册表 Run 键失败：{e}")),
+        };
         key.set_value(VALUE_NAME, &value)
             .map_err(|e| format!("写开机自启注册表失败：{e}"))
     } else {
+        let key = match hkcu.open_subkey_with_flags(RUN_KEY, KEY_SET_VALUE) {
+            Ok(k) => k,
+            // 键都不存在，自然也没有要删的值：目的已达成。
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(e) => return Err(format!("打开注册表 Run 键失败：{e}")),
+        };
         match key.delete_value(VALUE_NAME) {
             Ok(()) => Ok(()),
             // 值本来就不存在：目的已达成，不算错误。
